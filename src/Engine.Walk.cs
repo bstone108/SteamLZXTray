@@ -118,17 +118,22 @@ internal sealed partial class Engine
     {
         if (FileOps.IsWofCompressed(e))
         {
-            if (!WaitForIdle(ctx.Unit)) return false;
-            if (ShouldPreemptCompression) return false;
+            if (!WaitUnlessPaused()) return false;
             if (!LibraryDiscovery.IsUnitExcluded(Settings, ctx.Unit))
                 return ProcessFile(ctx, full, rel, e);
             lock (_lock) { _curFile = rel; _state.RunFilesProcessed++; }
-            var r = FileOps.DecompressWof(full, out string detail);
-            _monitor.AddAttributedIo(e.Size);
-            if (r is DecompressResult.InUse or DecompressResult.Retryable)
-                ctx.InUse.Add((full, rel, e.Size));
-            else if (r is DecompressResult.Failed)
-                Log.Write($"Decompress failed: {rel} ({detail})");
+            EnterDecompressPriority();
+            DecompressResult r;
+            try
+            {
+                r = FileOps.DecompressWof(full, out string detail);
+                _monitor.AddAttributedIo(e.Size);
+                if (r is DecompressResult.InUse or DecompressResult.Retryable)
+                    ctx.InUse.Add((full, rel, e.Size));
+                else if (r is DecompressResult.Failed)
+                    Log.Write($"Decompress failed: {rel} ({detail})");
+            }
+            finally { LeaveDecompressPriority(); }
         }
         else
             lock (_lock) { _curFile = rel; _state.RunFilesProcessed++; }
@@ -142,14 +147,18 @@ internal sealed partial class Engine
         bool wof = entry != null ? FileOps.IsWofCompressed(entry.Value) : FileIsWofCompressed(full);
         if (wof)
         {
-            if (!WaitForIdle(u)) return false;
-            if (ShouldPreemptCompression) return false;
+            if (!WaitUnlessPaused()) return false;
             if (!LibraryDiscovery.IsUnitExcluded(Settings, u)) return true;
             lock (_lock) _curFile = rel;
-            var r = FileOps.DecompressWof(full, out string detail);
-            _monitor.AddAttributedIo(0);
-            if (r is DecompressResult.Failed)
-                Log.Write($"Decompress failed: {rel} ({detail})");
+            EnterDecompressPriority();
+            try
+            {
+                var r = FileOps.DecompressWof(full, out string detail);
+                _monitor.AddAttributedIo(0);
+                if (r is DecompressResult.Failed)
+                    Log.Write($"Decompress failed: {rel} ({detail})");
+            }
+            finally { LeaveDecompressPriority(); }
         }
         Advance(rel, false);
         return true;
@@ -245,6 +254,27 @@ internal sealed partial class Engine
                 _state.Save();
                 _lastStateSave = DateTime.UtcNow;
             }
+        }
+    }
+
+    /// <summary>
+    /// Exclusion-list decompression: start immediately (no CPU, drive, or foreground-game wait).
+    /// An explicit user Pause still pauses. Returns false if the app is stopping.
+    /// </summary>
+    private bool WaitUnlessPaused()
+    {
+        while (true)
+        {
+            if (_stop) return false;
+            if (!_paused)
+            {
+                SetPhase(Phase.Working, "");
+                return true;
+            }
+            if (CurrentWaitReason != "Paused") Log.Write("Waiting: Paused");
+            lock (_lock) _state.Save();
+            SetPhase(Phase.Paused, "Paused");
+            _wake.WaitOne(1000);
         }
     }
 

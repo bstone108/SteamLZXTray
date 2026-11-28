@@ -160,7 +160,11 @@ internal static class Native
 
     // ---- Priority ----
     public const int THREAD_MODE_BACKGROUND_BEGIN = 0x00010000;
+    public const int THREAD_MODE_BACKGROUND_END = 0x00020000;
     public const int THREAD_PRIORITY_IDLE = -15;
+    public const int THREAD_PRIORITY_NORMAL = 0;
+    public const int IoPriorityVeryLow = 0;
+    public const int IoPriorityNormal = 2;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

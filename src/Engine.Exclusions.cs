@@ -50,7 +50,7 @@ internal sealed partial class Engine
             _state.Save();
         }
         if (excluded)
-            Log.Write($"Exclusion list: {label} checked; queued to decompress and verify (takes priority over compression).");
+            Log.Write($"Exclusion list: {label} checked; queued to decompress immediately (takes priority over compression, not idle-gated).");
         else
             Log.Write($"Exclusion list: {label} unchecked; queued to verify and compress.");
         ThreadPool.QueueUserWorkItem(_ => RefreshLibraries());
@@ -93,6 +93,7 @@ internal sealed partial class Engine
         if (keys.Count == 0) return false;
 
         _applyingGameList = true;
+        EnterDecompressPriority();
         try
         {
             foreach (var key in keys)
@@ -118,6 +119,7 @@ internal sealed partial class Engine
         finally
         {
             _applyingGameList = false;
+            LeaveDecompressPriority();
             ClearStatusIfIdle();
         }
         return HasPendingDecompress;
@@ -279,7 +281,7 @@ internal sealed partial class Engine
                 continue;
             }
             if (!FileOps.IsWofCompressed(e)) continue;
-            if (!WaitForIdle(u, abortOnManualRequest: false)) return false;
+            if (!WaitUnlessPaused()) return false;
             if (!StillQueued(u.Key, GameListAction.Decompress)) return true;
             lock (_lock) _curFile = childRel;
             var r = FileOps.DecompressWof(childFull, out string detail);
@@ -362,6 +364,6 @@ internal sealed partial class Engine
             if (n > 0) _state.Save();
         }
         if (n > 0)
-            Log.Write($"Queued {n} newly excluded game(s) to decompress and verify (takes priority over compression).");
+            Log.Write($"Queued {n} newly excluded game(s) to decompress immediately (takes priority over compression, not idle-gated).");
     }
 }

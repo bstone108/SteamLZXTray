@@ -107,69 +107,63 @@ internal static class Installer
 
     private static void StopRunningInstance()
     {
-        bool signalled = false;
         try
         {
             using var ev = EventWaitHandle.OpenExisting(ExitEventName);
             ev.Set();
-            signalled = true;
             Log.Write("Installer: asked running instance to exit.");
         }
         catch (WaitHandleCannotBeOpenedException) { /* nothing running (or a build without the exit event) */ }
         catch (Exception ex) { Log.Write("Installer: exit signal failed: " + ex.Message); }
 
-        // Give it time to finish the file it's compressing (it stops at the next file boundary).
-        var deadline = DateTime.UtcNow.AddSeconds(15);
-        var nextNote = DateTime.UtcNow.AddSeconds(3);
+        // Handoff wait: 10 minutes total from this point. The running app stops at the next file
+        // boundary; a kernel compression call on a large file can still take a long time to finish,
+        // even after a kill. Log every 10 s so the wait is visible.
+        var start = DateTime.UtcNow;
+        var deadline = start.AddMinutes(10);
+        var killAfter = start.AddSeconds(15);
+        var nextNote = start.AddSeconds(10);
+        bool killed = false;
+
         while (DateTime.UtcNow < deadline)
         {
-            if (CountInstances(installedOnly: false) == 0) return;
-            if (!signalled && CountInstances(installedOnly: true) == 0) break; // only foreign copies; nothing to wait for
-            if (signalled && DateTime.UtcNow >= nextNote)
+            if (CountInstances(installedOnly: true) == 0)
             {
-                Log.Write("Installer: waiting for old copy to finish current file...");
-                nextNote = DateTime.UtcNow.AddSeconds(10);
+                if (DateTime.UtcNow - start > TimeSpan.FromSeconds(1))
+                    Log.Write($"Installer: old copy exited after {(DateTime.UtcNow - start).TotalSeconds:0} s.");
+                break; // foreign copies (if any) are never waited on or killed
+            }
+
+            if (!killed && DateTime.UtcNow >= killAfter)
+            {
+                foreach (var p in FindInstances(installedOnly: true))
+                {
+                    try
+                    {
+                        Log.Write($"Installer: instance pid {p.Id} still running after 15 s; killing it (then waiting out the rest of the 10 min for the current file to finish).");
+                        p.Kill();
+                        p.WaitForExit(5000);
+                    }
+                    catch (Exception ex) { Log.Write($"Installer: kill failed for pid {p.Id}: {ex.Message}"); }
+                    finally { p.Dispose(); }
+                }
+                killed = true;
+            }
+
+            if (DateTime.UtcNow >= nextNote)
+            {
+                var left = FindInstances(installedOnly: true);
+                string pids = left.Count == 0 ? "none" : string.Join(", ", left.Select(p => p.Id));
+                foreach (var p in left) p.Dispose();
+                Log.Write($"Installer: waiting for old copy (pid {pids}) to finish current file... ({(DateTime.UtcNow - start).TotalSeconds:0} s / 10 min)");
+                nextNote = nextNote.AddSeconds(10);
             }
             Thread.Sleep(250);
         }
 
-        foreach (var p in FindInstances(installedOnly: true))
-        {
-            try
-            {
-                Log.Write($"Installer: instance pid {p.Id} did not exit in time; killing it.");
-                p.Kill();
-                p.WaitForExit(5000);
-            }
-            catch (Exception ex) { Log.Write($"Installer: kill failed for pid {p.Id}: {ex.Message}"); }
-            finally { p.Dispose(); }
-        }
-
-        // A process stuck in a kernel compression call can't end until Windows finishes that file, even after
-        // a kill. Keep waiting (up to 3 minutes) so the exe unlocks before we copy and relaunch.
-        var start = DateTime.UtcNow;
-        var killDeadline = start.AddMinutes(3);
-        nextNote = start;
-        while (DateTime.UtcNow < killDeadline)
-        {
-            var left = FindInstances(installedOnly: true);
-            if (left.Count == 0)
-            {
-                if (DateTime.UtcNow - start > TimeSpan.FromSeconds(1))
-                    Log.Write($"Installer: old copy exited after {(DateTime.UtcNow - start).TotalSeconds:0} s more.");
-                break;
-            }
-            if (DateTime.UtcNow >= nextNote)
-            {
-                Log.Write($"Installer: waiting for old copy (pid {string.Join(", ", left.Select(p => p.Id))}) to finish current file... ({(DateTime.UtcNow - start).TotalSeconds:0} s)");
-                nextNote = DateTime.UtcNow.AddSeconds(10);
-            }
-            foreach (var p in left) p.Dispose();
-            Thread.Sleep(500);
-        }
         if (FindInstances(installedOnly: true) is { Count: > 0 } stuck)
         {
-            foreach (var p in stuck) { Log.Write($"Installer: old copy pid {p.Id} still hasn't exited after 3 min; trying to install anyway."); p.Dispose(); }
+            foreach (var p in stuck) { Log.Write($"Installer: old copy pid {p.Id} still hasn't exited after 10 min; trying to install anyway."); p.Dispose(); }
         }
 
         foreach (var p in FindInstances(installedOnly: false))

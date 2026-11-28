@@ -53,8 +53,8 @@ internal static class InstructionsTab
         ("Exclusion list", new[]
         {
             "The Exclusion list tab shows currently installed Steam games (those with an ACF, a fully installed StateFlags value, and an install folder) and any custom folders that still exist. There is no Save button: ticking or unticking a box applies immediately and is remembered.",
-            "A checked game is skipped by every kind of pass (scheduled, Steam-update, or Run Now) and is not counted in the Status totals. It is queued to be decompressed and verified, as top priority, ahead of any compression work (the current pass stops at the next file, then resumes). Idle and pause rules still apply.",
-            "An unchecked game is queued to be verified and compressed again. The last click is the desired state: changing a box replaces that game's queued action, and toggling back cancels the pending opposite action. The queue is kept across restarts.",
+            "A checked game is skipped by every kind of pass (scheduled, Steam-update, or Run Now) and is not counted in the Status totals. Checking it starts decompression immediately, without waiting for the PC to be idle, so you can play the game. The worker also switches to normal CPU and I/O priority for that job (it returns to background/low priority when compression resumes). It takes priority over compression: the current pass stops at the next file, saves its place, and resumes afterwards. An explicit Pause still pauses decompression.",
+            "An unchecked game is queued to be verified and compressed again under the normal idle rules (CPU, drive, and a game in the foreground) and at the usual background priority. The last click is the desired state: changing a box replaces that game's queued action, and toggling back cancels the pending opposite action. The queue is kept across restarts.",
             "Games that are no longer installed, and custom folders that no longer exist, are removed from the list and from saved exclusions when libraries are rescanned and at startup.",
             "Add folder... (at the bottom of the tab) adds a custom folder, the same as on the Settings tab.",
         }),
@@ -74,6 +74,7 @@ internal static class InstructionsTab
             "Steam updates and \"Verify integrity of game files\" write files back uncompressed. The next pass compresses them again.",
             "If a game's anti-cheat objects to compressed files, check it on the Exclusion list tab so it is skipped and decompressed.",
             "Created, accessed, and modified file dates are written back after a file is compressed or decompressed.",
+            "When you install or update, the new exe asks the running app to save and exit, then waits up to 10 minutes for it to finish the current file (it logs every 10 seconds). If the installed copy is still running after 15 seconds, that copy is killed; the wait continues for the rest of the 10 minutes in case Windows is still finishing a large file. If it is still running after 10 minutes, setup tries to copy the new exe anyway.",
             "Your data (settings, progress, logs) is kept in %LOCALAPPDATA%\\SteamLZXTray. The program is in %LOCALAPPDATA%\\Programs\\SteamLZXTray.",
         }),
     };

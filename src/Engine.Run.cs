@@ -17,9 +17,44 @@ internal sealed partial class Engine
             StateMask = Native.THREAD_POWER_THROTTLING_EXECUTION_SPEED,
         };
         bool ecoOk = Native.SetThreadInformation(t, Native.ThreadPowerThrottling, ref eco, Marshal.SizeOf<Native.THREAD_POWER_THROTTLING_STATE>());
-        int ioPrio = 0; // IoPriorityVeryLow
+        int ioPrio = Native.IoPriorityVeryLow;
         int nt = Native.NtSetInformationProcess(Native.GetCurrentProcess(), Native.ProcessIoPriority, ref ioPrio, sizeof(int));
         Log.Write($"Worker priority: background-mode={bg}, idle-priority={idle}, EcoQoS={ecoOk}, process I/O VeryLow NTSTATUS=0x{nt:X8}");
+    }
+
+    /// <summary>
+    /// Normal CPU and I/O priority for Exclusion-list decompression, so a checked game can be unpacked quickly.
+    /// Call <see cref="ApplyLowPriority"/> when returning to compression.
+    /// </summary>
+    private static void ApplyBoostedPriority()
+    {
+        IntPtr t = Native.GetCurrentThread();
+        bool bgEnd = Native.SetThreadPriority(t, Native.THREAD_MODE_BACKGROUND_END);
+        bool normal = Native.SetThreadPriority(t, Native.THREAD_PRIORITY_NORMAL);
+        var eco = new Native.THREAD_POWER_THROTTLING_STATE
+        {
+            Version = Native.THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask = Native.THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask = 0, // turn EcoQoS off
+        };
+        bool ecoOff = Native.SetThreadInformation(t, Native.ThreadPowerThrottling, ref eco, Marshal.SizeOf<Native.THREAD_POWER_THROTTLING_STATE>());
+        int ioPrio = Native.IoPriorityNormal;
+        int nt = Native.NtSetInformationProcess(Native.GetCurrentProcess(), Native.ProcessIoPriority, ref ioPrio, sizeof(int));
+        Log.Write($"Worker priority (decompress): background-mode-end={bgEnd}, normal-priority={normal}, EcoQoS-off={ecoOff}, process I/O Normal NTSTATUS=0x{nt:X8}");
+    }
+
+    private int _decompressPriorityDepth;
+
+    private void EnterDecompressPriority()
+    {
+        if (System.Threading.Interlocked.Increment(ref _decompressPriorityDepth) == 1)
+            ApplyBoostedPriority();
+    }
+
+    private void LeaveDecompressPriority()
+    {
+        if (System.Threading.Interlocked.Decrement(ref _decompressPriorityDepth) == 0)
+            ApplyLowPriority();
     }
 
     private void WorkerMain()
