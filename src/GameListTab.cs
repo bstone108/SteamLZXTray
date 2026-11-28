@@ -87,16 +87,66 @@ internal sealed partial class MainForm
     private void RefreshGameList()
     {
         if (_lstGames == null) return;
+        var items = _engine.GetGameListItems();
         _loadingGameList = true;
         try
         {
-            var items = _engine.GetGameListItems();
+            // Checking a box triggers a library refresh, which used to Clear+re-add and jump to the top.
+            // If the items are the same, only update check marks so scroll and selection stay put.
+            if (GameListItemsMatch(items))
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (_lstGames.GetItemChecked(i) != items[i].Excluded)
+                        _lstGames.SetItemChecked(i, items[i].Excluded);
+                }
+                return;
+            }
+
+            int top = _lstGames.TopIndex;
+            int selected = _lstGames.SelectedIndex;
+            string? topKey = GameListKeyAt(top);
+            string? selectedKey = GameListKeyAt(selected);
+
             _lstGames.BeginUpdate();
             _lstGames.Items.Clear();
             foreach (var item in items)
                 _lstGames.Items.Add(item, item.Excluded);
             _lstGames.EndUpdate();
+
+            if (_lstGames.Items.Count == 0) return;
+            int newSelected = IndexOfGameListKey(selectedKey);
+            _lstGames.SelectedIndex = newSelected >= 0 ? newSelected
+                : Math.Clamp(selected, -1, _lstGames.Items.Count - 1);
+            int newTop = IndexOfGameListKey(topKey);
+            _lstGames.TopIndex = Math.Clamp(newTop >= 0 ? newTop : top, 0, _lstGames.Items.Count - 1);
         }
         finally { _loadingGameList = false; }
+    }
+
+    private bool GameListItemsMatch(List<ExcludableItem> items)
+    {
+        if (_lstGames.Items.Count != items.Count) return false;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (_lstGames.Items[i] is not ExcludableItem cur
+                || !cur.Key.Equals(items[i].Key, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(cur.DisplayName, items[i].DisplayName, StringComparison.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
+    private string? GameListKeyAt(int index) =>
+        index >= 0 && index < _lstGames.Items.Count && _lstGames.Items[index] is ExcludableItem item
+            ? item.Key : null;
+
+    private int IndexOfGameListKey(string? key)
+    {
+        if (key == null) return -1;
+        for (int i = 0; i < _lstGames.Items.Count; i++)
+            if (_lstGames.Items[i] is ExcludableItem item && item.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+                return i;
+        return -1;
     }
 }
