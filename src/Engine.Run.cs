@@ -34,6 +34,18 @@ internal sealed partial class Engine
         {
             try
             {
+                // Exclusion list desired-state work (decompress first, then compress-verify) beats any pass.
+                if (HasPendingGameListWork)
+                {
+                    ProcessGameListQueue();
+                    if (HasPendingGameListWork && !_stop)
+                    {
+                        SetPhase(_paused ? Phase.Paused : Phase.Waiting, "Waiting to finish Exclusion list changes");
+                        _wake.WaitOne(TimeSpan.FromSeconds(30));
+                    }
+                    continue;
+                }
+
                 if (_manualRequested)
                 {
                     _manualRequested = false;
@@ -46,8 +58,12 @@ internal sealed partial class Engine
                     {
                         if (_state.PendingTriggerKeys.Count > 0)
                         {
-                            triggered = _state.PendingTriggerKeys.ToList();
+                            triggered = _state.PendingTriggerKeys
+                                .Where(k => !_settings.IsGameExcluded(k))
+                                .ToList();
                             _state.PendingTriggerKeys.Clear();
+                            if (triggered.Count == 0) triggered = null;
+                            else _state.Save();
                         }
                     }
                     if (triggered != null) StartRun(RunKind.Triggered, triggered);
@@ -146,11 +162,14 @@ internal sealed partial class Engine
         var settings = Settings;
         var libs = LibraryDiscovery.Discover(settings);
         var units = LibraryDiscovery.BuildUnits(libs);
+        LibraryDiscovery.ApplyExclusionCounts(libs, units, settings);
+        PruneExclusions(libs, settings);
         _monitor.SetGameRoots(libs.Select(l => l.WalkRoot));
         foreach (var l in libs.Where(l => l.Supported)) _monitor.WatchDrive(l.VolumeRoot);
         lock (_lock)
         {
-            foreach (var lib in libs) lib.CompletedCount = units.Count(u => u.Library == lib && IsCompletedForDisplay(u));
+            foreach (var lib in libs)
+                lib.CompletedCount = units.Count(u => u.Library == lib && !LibraryDiscovery.IsUnitExcluded(settings, u) && IsCompletedForDisplay(u));
             _libraries = libs;
         }
         LibrariesChanged?.Invoke();
@@ -168,15 +187,36 @@ internal sealed partial class Engine
         if (_state.CurrentUnitKey != null)
         {
             int idx = units.FindIndex(u => u.Key.Equals(_state.CurrentUnitKey, StringComparison.OrdinalIgnoreCase));
-            if (idx >= 0) { start = idx; resumeRel = _state.LastCompletedRelPath; }
+            if (idx >= 0)
+            {
+                // Stay in the queued unit, even if it is now checked. Each remaining file is guarded:
+                // decompress if compressed, otherwise skip; never compress.
+                if (LibraryDiscovery.IsUnitExcluded(settings, units[idx]))
+                    Log.Write($"Resume position is inside {units[idx].DisplayName}, which is now excluded; remaining files will be decompressed or skipped, never compressed.");
+                start = idx;
+                resumeRel = _state.LastCompletedRelPath;
+            }
+            else if (settings.IsGameExcluded(_state.CurrentUnitKey))
+            {
+                Log.Write($"Resume unit '{_state.CurrentUnitKey}' is excluded and no longer in this walk list; continuing after it.");
+                start = units.Count;
+                resumeRel = null;
+            }
             else Log.Write($"Resume unit '{_state.CurrentUnitKey}' no longer exists; starting from the beginning.");
         }
 
         for (int i = start; i < units.Count; i++)
         {
-            if (ShouldAbort) return;
+            if (ShouldAbort || ShouldPreemptCompression) return;
             var u = units[i];
             bool resuming = i == start && resumeRel != null;
+            // New scheduled/manual work skips checked games. Items already in this pass's queue
+            // (resume position or a triggered key) are still walked; the per-file guard keeps that safe.
+            if (LibraryDiscovery.IsUnitExcluded(settings, u) && !resuming && kind != RunKind.Triggered)
+            {
+                resumeRel = null;
+                continue;
+            }
 
             // Triggered runs walk every queued game, even if the buildid in the game log already matches
             // (a verify/repair can rewrite files uncompressed without changing buildid).
@@ -201,6 +241,11 @@ internal sealed partial class Engine
             {
                 lock (_lock) _state.Save();
                 return;
+            }
+            if (LibraryDiscovery.IsUnitExcluded(Settings, u))
+            {
+                // Walked only to apply the excluded-file guard; never record as compression-complete.
+                continue;
             }
             if (result == UnitResult.Completed) MarkUnitComplete(u);
             else Log.Write($"{u.DisplayName}: some files were in use; will retry next pass.");

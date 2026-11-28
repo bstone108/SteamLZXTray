@@ -20,9 +20,11 @@ internal sealed partial class Engine
             AppSettings s = Settings;
             var libs = LibraryDiscovery.Discover(s);
             var units = LibraryDiscovery.BuildUnits(libs);
+            LibraryDiscovery.ApplyExclusionCounts(libs, units, s);
+            PruneExclusions(libs, s);
             lock (_lock)
                 foreach (var lib in libs)
-                    lib.CompletedCount = units.Count(u => u.Library == lib && IsCompletedForDisplay(u));
+                    lib.CompletedCount = units.Count(u => u.Library == lib && !LibraryDiscovery.IsUnitExcluded(s, u) && IsCompletedForDisplay(u));
             foreach (var lib in libs)
                 Log.Write($"Library [{lib.Kind}] {lib.Path}: {lib.Status}" + (lib.Supported ? $" ({lib.UnitCount} units, {lib.CompletedCount} done)" : ""));
             _monitor.SetGameRoots(libs.Select(l => l.WalkRoot));
@@ -146,6 +148,7 @@ internal sealed partial class Engine
                          && !knownSame
                          // No last-known baseline yet: fall back to the game-log buildid (legacy watcher behavior).
                          && !(!seeded && _gameLog.Steam.TryGetValue(key, out var logged) && logged.BuildId == acf.BuildId)
+                         && !_settings.IsGameExcluded(key)
                          && !_state.PendingTriggerKeys.Contains(key, StringComparer.OrdinalIgnoreCase);
             if (queue) _state.PendingTriggerKeys.Add(key);
             _state.Save();
@@ -281,6 +284,7 @@ internal sealed partial class Engine
                 else if (!prev.SameAs(now)) why = "changed since last known state";
             }
             if (why == null) continue;
+            if (Settings.IsGameExcluded(key)) continue;
             lock (_lock)
             {
                 if (_state.PendingTriggerKeys.Contains(key, StringComparer.OrdinalIgnoreCase)) continue;

@@ -17,6 +17,11 @@ internal sealed class RunState
     public bool CurrentUnitIncomplete { get; set; }
     public List<string> TriggeredUnitKeys { get; set; } = new();
     public List<string> PendingTriggerKeys { get; set; } = new();
+    /// <summary>
+    /// Exclusion list checkbox actions waiting to be applied (decompress if checked, compress if unchecked).
+    /// One entry per game; the last click replaces any previous action. Survives restarts.
+    /// </summary>
+    public List<PendingGameListItem> PendingGameListActions { get; set; } = new();
     public DateTime? LastScheduledRunUtc { get; set; }
     public DateTime? LastRunCompletedUtc { get; set; }
     public long TotalBytesSaved { get; set; }
@@ -44,6 +49,7 @@ internal sealed class RunState
         s.LastKnownSteamState = new Dictionary<string, SteamGameState>(s.LastKnownSteamState ?? new(), StringComparer.OrdinalIgnoreCase);
         s.PendingTriggerKeys ??= new();
         s.TriggeredUnitKeys ??= new();
+        s.PendingGameListActions = NormalizeGameListActions(s.PendingGameListActions);
         return s;
     }
 
@@ -57,6 +63,53 @@ internal sealed class RunState
     internal static bool CountsForDisplay(bool ignoreGameLogForPass, DateTime? runStartedUtc, DateTime completedUtc) =>
         !ignoreGameLogForPass || (runStartedUtc != null && completedUtc > runStartedUtc.Value);
 
+    internal static List<PendingGameListItem> NormalizeGameListActions(List<PendingGameListItem>? items)
+    {
+        var list = new List<PendingGameListItem>();
+        if (items == null) return list;
+        var index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in items)
+        {
+            if (raw == null || string.IsNullOrWhiteSpace(raw.Key)) continue;
+            string key = raw.Key.Trim();
+            if (index.TryGetValue(key, out int i))
+                list[i].Action = raw.Action; // last action wins; keep the first key's casing
+            else
+            {
+                index[key] = list.Count;
+                list.Add(new PendingGameListItem { Key = key, Action = raw.Action });
+            }
+        }
+        return list;
+    }
+
+    /// <summary>Replace any queued action for this game (last click wins).</summary>
+    internal void SetGameListAction(string key, GameListAction action)
+    {
+        PendingGameListActions.RemoveAll(x => x.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        PendingGameListActions.Add(new PendingGameListItem { Key = key, Action = action });
+    }
+
+    internal bool RemoveGameListAction(string key)
+    {
+        int n = PendingGameListActions.RemoveAll(x => x.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        return n > 0;
+    }
+
+    internal List<string> GameListKeys(GameListAction action) =>
+        PendingGameListActions.Where(x => x.Action == action).Select(x => x.Key).ToList();
+
+    internal bool HasGameListAction(string key, GameListAction action) =>
+        PendingGameListActions.Any(x => x.Action == action && x.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>Desired Exclusion list state for one game, persisted in state.json until it has been applied.</summary>
+internal enum GameListAction { Decompress, Compress }
+
+internal sealed class PendingGameListItem
+{
+    public string Key { get; set; } = "";
+    public GameListAction Action { get; set; }
 }
 
 /// <summary>Install-state fingerprint of one Steam game (buildid, LastUpdated, SizeOnDisk, StateFlags), stored in state.json.</summary>

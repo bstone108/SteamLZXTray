@@ -29,7 +29,8 @@ Get the latest build from **[Releases](https://github.com/bstone108/SteamLZXTray
 
 ## What it does
 - **Finds libraries**: reads the Steam path from `HKCU\Software\Valve\Steam\SteamPath` (falls back to `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`), then parses `steamapps\libraryfolders.vdf` (new and old formats). Libraries on volumes that aren't NTFS, are read-only or networked, or are on a drive you've added to **Excluded drives** (empty by default) are listed as *Skipped* and never touched.
-- **Custom folders**: in Settings, use Add/Remove to include non-Steam folders. Each top-level subfolder is one unit, plus one unit for loose files in the root. The same checks, idle gating, skip list and resume apply.
+- **Custom folders**: in Settings (or Add folder... on the Exclusion list tab), use Add/Remove to include non-Steam folders. Each top-level subfolder is one unit, plus one unit for loose files in the root. The same checks, idle gating, skip list and resume apply.
+- **Exclusion list**: a tab of currently installed Steam games (ACF present, StateFlags fully installed, install folder exists) and existing custom folders. Checkboxes apply instantly; there is no Save button. A checked game is skipped by every pass and is not counted in Status totals; it is queued to be decompressed and verified, as top priority, ahead of compression (a running pass stops at the next file). An unchecked game is queued to be verified and compressed again. The last click replaces that game's queued action (toggling back cancels the opposite one). The queue is kept across restarts. Uninstalled games and missing custom folders are removed from the list and from saved exclusions on startup and on a library rescan.
 - **Per-file walk**: games are walked one at a time, only those with `StateFlags == 4` (fully installed), in `steamapps\common\<installdir>`. For each file:
   - Already WOF-compressed (reparse tag `IO_REPARSE_TAG_WOF`, read straight from the directory listing): skipped instantly.
   - Smaller than the minimum size (default 4 KB), NTFS-compressed, encrypted, sparse, cloud placeholder, or another reparse point: skipped. Junctions and symlinks are never followed.
@@ -64,8 +65,8 @@ Get the latest build from **[Releases](https://github.com/bstone108/SteamLZXTray
 ## Data (all in `%LOCALAPPDATA%\SteamLZXTray\`, kept across updates)
 | File | Purpose |
 |---|---|
-| `settings.json` (+`.bak`) | settings (including the Start Menu shortcut on/off) |
-| `state.json` (+`.bak`) | resume position, run stats, queued update triggers, pass-start game snapshot, last-known ACF state, totals |
+| `settings.json` (+`.bak`) | settings (including excluded games, custom folders, and the Start Menu shortcut on/off) |
+| `state.json` (+`.bak`) | resume position, run stats, queued update triggers, Exclusion list verify queue, pass-start game snapshot, last-known ACF state, totals |
 | `gamelog.json` (+`.bak`) | compressed games (library+appid → buildid) and custom-folder signatures |
 | `skiplist` | append-only, fsync'd per line: `size|mtime|reason|path` |
 | `logs\SteamLZXTray.log` | rotates at 2 MB, keeps 5 |
@@ -73,9 +74,8 @@ Get the latest build from **[Releases](https://github.com/bstone108/SteamLZXTray
 
 ## Caveats
 - **Steam updates and verifies rewrite files uncompressed.** Turn on *Watch for Steam updates* (or rely on the schedule) to recompress them.
-- **Anti-cheat**: some anti-cheat titles may object to WOF-compressed binaries. If a game misbehaves, verify it in Steam (which rewrites it uncompressed). There is no per-game exclusion list yet, so a later run would compress it again.
+- **Anti-cheat**: some anti-cheat titles may object to WOF-compressed binaries. Check those games on the Exclusion list tab so they are skipped and decompressed automatically (you don't have to verify them in Steam).
 - **DirectStorage** games aren't detected or excluded in this build. Compression works, but decompression costs CPU when the game loads assets.
-- **Kopia / SteamBackup.ps1**: compression never changes ACF files, so ACF-triggered backups aren't affected. WOF doesn't change file contents as read by applications, and this tool explicitly restores mtimes, so mtime-based change detection shouldn't re-read compressed files. The NTFS *change time* (ctime) does change; that only matters if your backup checks ctime.
 - A very large file is compressed in a single kernel call, so idle checks happen between files, not mid-file.
 - Drive-busy detection subtracts this app's own I/O, using the larger of the process I/O counters and the bytes it knows it read and wrote. That's an approximation: cached reads and WOF writes may be attributed differently.
 - **Excluded drives** is empty by default, so every compatible drive is processed. Add drive letters in Settings to keep the tool off them.

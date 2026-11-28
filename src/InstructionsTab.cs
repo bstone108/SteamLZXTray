@@ -50,11 +50,19 @@ internal static class InstructionsTab
             "Custom folders (non-Steam): extra folders to compress, such as other game launchers' libraries. Add opens a folder picker. Remove deletes the selected folder from the list. Both save immediately.",
             "Custom folders are tracked per top-level subfolder. Unchanged subfolders are skipped on scheduled passes.",
         }),
+        ("Exclusion list", new[]
+        {
+            "The Exclusion list tab shows currently installed Steam games (those with an ACF, a fully installed StateFlags value, and an install folder) and any custom folders that still exist. There is no Save button: ticking or unticking a box applies immediately and is remembered.",
+            "A checked game is skipped by every kind of pass (scheduled, Steam-update, or Run Now) and is not counted in the Status totals. It is queued to be decompressed and verified, as top priority, ahead of any compression work (the current pass stops at the next file, then resumes). Idle and pause rules still apply.",
+            "An unchecked game is queued to be verified and compressed again. The last click is the desired state: changing a box replaces that game's queued action, and toggling back cancels the pending opposite action. The queue is kept across restarts.",
+            "Games that are no longer installed, and custom folders that no longer exist, are removed from the list and from saved exclusions when libraries are rescanned and at startup.",
+            "Add folder... (at the bottom of the tab) adds a custom folder, the same as on the Settings tab.",
+        }),
         ("Buttons", new[]
         {
             "Run Now: starts a full pass right away over everything, ignoring the record of finished games. Already compressed files and skip-listed files are still passed over quickly. It also un-pauses the app.",
             "Pause / Resume: stops work after the current file, or continues it. A running pass stays saved while paused.",
-            "Rescan libraries: re-reads your Steam libraries and custom folders and refreshes the list on the Status tab.",
+            "Rescan libraries: re-reads your Steam libraries and custom folders and refreshes the Status and Exclusion list tabs. Games that are no longer installed drop off the Exclusion list.",
             "Clear skip list: forgets the files that didn't compress, so they're tried again on the next pass.",
             "Reset game log: forgets which games and folders are finished, so the next scheduled pass checks everything again.",
             "Check for updates now: checks GitHub immediately. With automatic install on, a newer version installs straight away. With it off, you're asked first.",
@@ -64,7 +72,8 @@ internal static class InstructionsTab
         ("Good to know", new[]
         {
             "Steam updates and \"Verify integrity of game files\" write files back uncompressed. The next pass compresses them again.",
-            "File dates aren't changed by compression, so backup tools that look at modified dates won't see changes.",
+            "If a game's anti-cheat objects to compressed files, check it on the Exclusion list tab so it is skipped and decompressed.",
+            "Created, accessed, and modified file dates are written back after a file is compressed or decompressed.",
             "Your data (settings, progress, logs) is kept in %LOCALAPPDATA%\\SteamLZXTray. The program is in %LOCALAPPDATA%\\Programs\\SteamLZXTray.",
         }),
     };

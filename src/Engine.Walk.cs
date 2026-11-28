@@ -18,8 +18,11 @@ internal sealed partial class Engine
     {
         var ctx = new WalkCtx { Unit = u, MinSize = Math.Max(0, Settings.MinFileSizeKB) * 1024L };
         string[]? resume = string.IsNullOrEmpty(resumeRel) ? null : resumeRel.Split('\\');
+        if (ShouldPreemptCompression) return UnitResult.Aborted;
         WalkDir(ctx, u.Root, "", resume, 0);
         if (ctx.Aborted) return UnitResult.Aborted;
+        if (LibraryDiscovery.IsUnitExcluded(Settings, u))
+            return UnitResult.Incomplete; // guard applied; do not treat as compression-complete
 
         // One more try for files that were in use during this pass.
         if (ctx.InUse.Count > 0)
@@ -29,7 +32,19 @@ internal sealed partial class Engine
             bool allDone = true;
             foreach (var (full, rel, size) in retry)
             {
+                if (ShouldPreemptCompression) return UnitResult.Aborted;
+                if (LibraryDiscovery.IsUnitExcluded(Settings, u))
+                {
+                    if (!HandleExcludedQueueFile(u, full, rel, entry: null)) return UnitResult.Aborted;
+                    continue;
+                }
                 if (!WaitForIdle(u)) return UnitResult.Aborted;
+                if (ShouldPreemptCompression) return UnitResult.Aborted;
+                if (LibraryDiscovery.IsUnitExcluded(Settings, u))
+                {
+                    if (!HandleExcludedQueueFile(u, full, rel, entry: null)) return UnitResult.Aborted;
+                    continue;
+                }
                 var r = FileOps.CompressLzx(full, size, out long saved, out _);
                 _monitor.AddAttributedIo(size + Math.Max(0, size - saved));
                 if (r == CompressResult.Compressed) AddSaved(saved);
@@ -53,7 +68,7 @@ internal sealed partial class Engine
         }
         foreach (var e in entries)
         {
-            if (ctx.Aborted || ShouldAbort)
+            if (ctx.Aborted || ShouldAbort || ShouldPreemptCompression)
             {
                 ctx.Aborted = true;
                 return;
@@ -93,9 +108,72 @@ internal sealed partial class Engine
         }
     }
 
+
+    /// <summary>
+    /// Per-item guard for a file in a checked (excluded) game: decompress it if it is WOF-compressed,
+    /// otherwise skip it. Never compress. The walk continues so stale queue entries stay safe.
+    /// Returns false if the walk must stop at this file boundary.
+    /// </summary>
+    private bool ProcessExcludedFile(WalkCtx ctx, string full, string rel, in FileEntry e)
+    {
+        if (FileOps.IsWofCompressed(e))
+        {
+            if (!WaitForIdle(ctx.Unit)) return false;
+            if (ShouldPreemptCompression) return false;
+            if (!LibraryDiscovery.IsUnitExcluded(Settings, ctx.Unit))
+                return ProcessFile(ctx, full, rel, e);
+            lock (_lock) { _curFile = rel; _state.RunFilesProcessed++; }
+            var r = FileOps.DecompressWof(full, out string detail);
+            _monitor.AddAttributedIo(e.Size);
+            if (r is DecompressResult.InUse or DecompressResult.Retryable)
+                ctx.InUse.Add((full, rel, e.Size));
+            else if (r is DecompressResult.Failed)
+                Log.Write($"Decompress failed: {rel} ({detail})");
+        }
+        else
+            lock (_lock) { _curFile = rel; _state.RunFilesProcessed++; }
+        Advance(rel, false);
+        return true;
+    }
+
+    /// <summary>Same guard when we only have a path (in-use retry). Returns false if the walk must stop.</summary>
+    private bool HandleExcludedQueueFile(WorkUnit u, string full, string rel, FileEntry? entry)
+    {
+        bool wof = entry != null ? FileOps.IsWofCompressed(entry.Value) : FileIsWofCompressed(full);
+        if (wof)
+        {
+            if (!WaitForIdle(u)) return false;
+            if (ShouldPreemptCompression) return false;
+            if (!LibraryDiscovery.IsUnitExcluded(Settings, u)) return true;
+            lock (_lock) _curFile = rel;
+            var r = FileOps.DecompressWof(full, out string detail);
+            _monitor.AddAttributedIo(0);
+            if (r is DecompressResult.Failed)
+                Log.Write($"Decompress failed: {rel} ({detail})");
+        }
+        Advance(rel, false);
+        return true;
+    }
+
+    private static bool FileIsWofCompressed(string path)
+    {
+        string? dir = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(dir)) return false;
+        string name = Path.GetFileName(path);
+        foreach (var e in FileOps.List(dir, out _))
+            if (e.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                return FileOps.IsWofCompressed(e);
+        return false;
+    }
+
     private bool ProcessFile(WalkCtx ctx, string full, string rel, in FileEntry e)
     {
+        if (LibraryDiscovery.IsUnitExcluded(Settings, ctx.Unit))
+            return ProcessExcludedFile(ctx, full, rel, e);
         if (!WaitForIdle(ctx.Unit)) return false;
+        if (ShouldPreemptCompression) return false;
+        if (LibraryDiscovery.IsUnitExcluded(Settings, ctx.Unit))
+            return ProcessExcludedFile(ctx, full, rel, e);
         lock (_lock) { _curFile = rel; _state.RunFilesProcessed++; }
 
         const uint skipAttrs = Native.FILE_ATTRIBUTE_COMPRESSED | Native.FILE_ATTRIBUTE_ENCRYPTED | Native.FILE_ATTRIBUTE_OFFLINE
@@ -108,6 +186,9 @@ internal sealed partial class Engine
             return true;
         }
 
+        // Last check immediately before the kernel call: a box checked during WaitForIdle must not compress.
+        if (LibraryDiscovery.IsUnitExcluded(Settings, ctx.Unit))
+            return ProcessExcludedFile(ctx, full, rel, e);
         var r = FileOps.CompressLzx(full, e.Size, out long saved, out string detail);
         _monitor.AddAttributedIo(e.Size + Math.Max(0, e.Size - saved));
         switch (r)
@@ -168,13 +249,14 @@ internal sealed partial class Engine
     }
 
     /// <summary>Blocks until conditions allow work. Returns false if the run must stop.</summary>
-    private bool WaitForIdle(WorkUnit u)
+    private bool WaitForIdle(WorkUnit u, bool abortOnManualRequest = true)
     {
         int goodStreak = 0;
         bool waited = false;
         while (true)
         {
-            if (ShouldAbort) return false;
+            if (_stop || (abortOnManualRequest && _manualRequested)) return false;
+            if (abortOnManualRequest && ShouldPreemptCompression) return false;
             AppSettings s = Settings;
             string reason = "";
             if (_paused) reason = "Paused";

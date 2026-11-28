@@ -2,7 +2,7 @@ using System.Drawing;
 
 namespace SteamLZXTray;
 
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private readonly Engine _engine;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 700 };
@@ -71,6 +71,7 @@ internal sealed class MainForm : Form
         var tabs = _tabs = new TabControl { Dock = DockStyle.Fill };
         tabs.TabPages.Add(_statusPage = BuildStatusTab());
         tabs.TabPages.Add(BuildSettingsTab());
+        tabs.TabPages.Add(BuildGameListTab());
         var logTab = new TabPage("Log") { Padding = new Padding(6) };
         logTab.Controls.Add(_log);
         tabs.TabPages.Add(logTab);
@@ -137,14 +138,14 @@ internal sealed class MainForm : Form
             ReflectIntegration();
         };
 
-        _engine.LibrariesChanged += () => { if (IsHandleCreated) BeginInvoke(new Action(RefreshLibraries)); };
+        _engine.LibrariesChanged += () => { if (IsHandleCreated) BeginInvoke(new Action(() => { RefreshLibraries(); RefreshGameList(); })); };
         DpiChanged += (_, _) => { ApplyDpiSizes(); _lastLibRows = -1; QueueFitLibraryList(); };
         ApplyDpiSizes();
         _timer.Tick += (_, _) => RefreshStatus();
         VisibleChanged += (_, _) =>
         {
             if (Updater != null) Updater.UiOpen = Visible;
-            if (Visible) { LoadSettingsToUi(); _lastLibRows = -1; RefreshLibraries(); RefreshStatus(); _timer.Start(); }
+            if (Visible) { LoadSettingsToUi(); _lastLibRows = -1; RefreshLibraries(); RefreshGameList(); RefreshStatus(); _timer.Start(); }
             else _timer.Stop();
         };
     }
@@ -432,10 +433,15 @@ internal sealed class MainForm : Form
             AutoInstallUpdates = _chkAutoUpdate.Checked,
             ExcludedDrives = ParseDrives(_txtExcluded.Text),
             CustomFolders = _lstCustom.Items.Cast<string>().ToList(),
+            ExcludedGames = _engine.Settings.ExcludedGames.ToList(),
         };
         try { _engine.ApplySettings(s); }
         catch (Exception ex) { MessageBox.Show(this, "Could not save settings: " + ex.Message, Text); }
     }
+
+    /// <summary>Unsupported libraries, or libraries whose remaining units are all excluded, show "-" like the Status list always has for skipped volumes.</summary>
+    private static string LibraryCountText(LibraryInfo l, int n) =>
+        l.Supported && !(l.UnitCount == 0 && l.ExcludedCount > 0) ? n.ToString() : "-";
 
     private void RefreshLibraries()
     {
@@ -448,8 +454,8 @@ internal sealed class MainForm : Form
                 l.Kind == LibraryKind.Steam ? "Steam" : "Custom",
                 l.Path,
                 l.FileSystem,
-                l.Supported ? l.UnitCount.ToString() : "-",
-                l.Supported ? l.CompletedCount.ToString() : "-",
+                LibraryCountText(l, l.UnitCount),
+                LibraryCountText(l, l.CompletedCount),
             });
             if (!l.Supported) it.ForeColor = Color.Gray;
             _libs.Items.Add(it);

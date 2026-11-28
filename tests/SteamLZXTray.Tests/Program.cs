@@ -18,6 +18,9 @@ var tests = new (string Name, Action Body)[]
     ("GameLog tolerates nulls and is case-insensitive", GameLogLoads),
     ("VDF parser reads appmanifest and libraryfolders", VdfParses),
     ("Fmt.Bytes", FmtBytes),
+    ("Missing ExcludedGames is an empty list", ExcludedGamesMissingIsEmpty),
+    ("Exclusion prune keeps Steam keys when Steam or the library is unavailable", ExclusionPruneIsConservative),
+    ("Exclusion list queue: last click wins and toggling back replaces the opposite action", GameListQueueLastWins),
 };
 
 int failed = 0;
@@ -74,6 +77,7 @@ static void RunStatePropertyNames()
         "TriggeredUnitKeys", "PendingTriggerKeys", "LastScheduledRunUtc", "LastRunCompletedUtc",
         "TotalBytesSaved", "TotalFilesCompressed", "RunBytesSaved", "RunFilesProcessed", "RunFilesCompressed",
         "HasPassStartSnapshot", "IgnoreGameLogForPass", "PassStartSnapshot", "HasLastKnownSteamState", "LastKnownSteamState",
+        "PendingGameListActions",
     }, "state.json");
     SameSet(PropertyNames(new SteamGameState()), new[] { "Name", "BuildId", "LastUpdated", "SizeOnDisk", "StateFlags" }, "snapshot entry");
 }
@@ -123,10 +127,11 @@ static void CurrentStateLoads()
 static void RunStateNulls()
 {
     var s = RunState.Normalize(LoadJson("""
-        { "PassStartSnapshot": null, "LastKnownSteamState": null, "PendingTriggerKeys": null, "TriggeredUnitKeys": null }
+        { "PassStartSnapshot": null, "LastKnownSteamState": null, "PendingTriggerKeys": null, "TriggeredUnitKeys": null, "PendingGameListActions": null }
         """, () => new RunState()));
     Check(s.PassStartSnapshot != null && s.LastKnownSteamState != null, "dictionaries");
     Check(s.PendingTriggerKeys != null && s.TriggeredUnitKeys != null, "lists");
+    Check(s.PendingGameListActions != null && s.PendingGameListActions.Count == 0, "PendingGameListActions empty");
 }
 
 static void RunStateRoundTrip()
@@ -172,6 +177,7 @@ static void SettingsPropertyNames()
     {
         "CpuThresholdPercent", "DriveThresholdMBps", "ScheduleMode", "DailyTime", "IntervalHours", "WatchSteamUpdates",
         "MinFileSizeKB", "TreatFullscreenAsGame", "AutoInstallUpdates", "StartMenuShortcut", "CustomFolders", "ExcludedDrives",
+        "ExcludedGames",
     }, "settings.json");
 }
 
@@ -184,6 +190,7 @@ static void SettingsNullsAndDailyTime()
     Check(s.IsExcluded(@"E:\Games") && !s.IsExcluded(@"D:\Games"), "IsExcluded");
     Check(new AppSettings { DailyTime = "garbage" }.DailyTimeOfDay() == TimeSpan.FromHours(3), "bad DailyTime falls back to 03:00");
     Check(s.WatchSteamUpdates && s.AutoInstallUpdates, "missing properties keep defaults");
+    Check(AppSettings.NormalizeKeys(s.ExcludedGames).Count == 0, "missing ExcludedGames is empty");
 }
 
 static void StartWithWindowsLoad()
@@ -309,4 +316,86 @@ static void FmtBytes()
     Check(Fmt.Bytes(0) == "0 B", Fmt.Bytes(0));
     Check(Fmt.Bytes(1536) == $"{1.5:0.##} KB", Fmt.Bytes(1536));
     Check(Fmt.Bytes(5L * 1024 * 1024 * 1024) == "5 GB", Fmt.Bytes(5L * 1024 * 1024 * 1024));
+}
+
+static void ExcludedGamesMissingIsEmpty()
+{
+    var missing = LoadJson("""{ "CpuThresholdPercent": 50 }""", () => new AppSettings());
+    Check(AppSettings.NormalizeKeys(missing.ExcludedGames).Count == 0, "missing key");
+    var nul = LoadJson("""{ "ExcludedGames": null }""", () => new AppSettings());
+    Check(AppSettings.NormalizeKeys(nul.ExcludedGames).Count == 0, "explicit null");
+    var empty = LoadJson("""{ "ExcludedGames": [] }""", () => new AppSettings());
+    Check(AppSettings.NormalizeKeys(empty.ExcludedGames).Count == 0, "empty array");
+    var kept = AppSettings.NormalizeKeys(new List<string> { @"D:\Steam|220", @" D:\STEAM|220 ", "", "  " });
+    Check(kept.Count == 1 && kept[0] == @"D:\Steam|220", "duplicates and blanks dropped, first casing kept");
+}
+
+static void ExclusionPruneIsConservative()
+{
+    var steamKey = @"D:\Library|730";
+    var customGone = @"E:\OldFolder";
+    var customKept = @"F:\Games";
+    var saved = new[] { steamKey, customGone, customKept };
+    var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { customKept };
+    var catalogued = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { @"D:\Library" };
+
+    var pruned = AppSettings.KeysToPrune(saved, keep, catalogued, steamFound: false);
+    Check(pruned.SequenceEqual(new[] { customGone }), "Steam key kept when Steam was not found; missing custom folder pruned");
+
+    keep.Clear();
+    keep.Add(customKept);
+    pruned = AppSettings.KeysToPrune(saved, keep, cataloguedSteamLibraries: new HashSet<string>(StringComparer.OrdinalIgnoreCase), steamFound: true);
+    Check(pruned.SequenceEqual(new[] { customGone }), "Steam key kept when its library was not catalogued");
+
+    pruned = AppSettings.KeysToPrune(saved, keep, catalogued, steamFound: true);
+    Check(pruned.Count == 2 && pruned.Contains(steamKey) && pruned.Contains(customGone), "uninstalled Steam game pruned when its library was catalogued");
+
+    keep.Add(steamKey);
+    pruned = AppSettings.KeysToPrune(saved, keep, catalogued, steamFound: true);
+    Check(pruned.SequenceEqual(new[] { customGone }), "installed Steam game and existing custom folder kept");
+
+    Check(AppSettings.IsSteamExclusionKey(steamKey), "steam key");
+    Check(AppSettings.IsSteamExclusionKey(@"C:\a|12"), "numeric appid");
+    Check(!AppSettings.IsSteamExclusionKey(customKept), "custom path is not a Steam key");
+    Check(!AppSettings.IsSteamExclusionKey("no-pipe"), "no pipe");
+}
+
+static void GameListQueueLastWins()
+{
+    var s = new RunState();
+    s.SetGameListAction("L|1", GameListAction.Decompress);
+    s.SetGameListAction("L|2", GameListAction.Compress);
+    Check(s.PendingGameListActions.Count == 2, "two games");
+    s.SetGameListAction("L|1", GameListAction.Compress);
+    Check(s.PendingGameListActions.Count == 2, "still two after replace");
+    Check(s.HasGameListAction("l|1", GameListAction.Compress) && !s.HasGameListAction("L|1", GameListAction.Decompress), "last click wins, opposite cancelled");
+    s.SetGameListAction("L|1", GameListAction.Decompress);
+    Check(s.HasGameListAction("L|1", GameListAction.Decompress), "toggle back queues decompress again");
+    Check(s.GameListKeys(GameListAction.Decompress).Count == 1 && s.GameListKeys(GameListAction.Compress).SequenceEqual(new[] { "L|2" }), "other game unchanged");
+
+    var loaded = RunState.Normalize(LoadJson("""
+        { "PendingGameListActions": [
+            { "Key": "A|1", "Action": "Decompress" },
+            { "Key": "a|1", "Action": "Compress" },
+            { "Key": "", "Action": "Decompress" },
+            null
+          ] }
+        """, () => new RunState()));
+    Check(loaded.PendingGameListActions.Count == 1, "normalize drops blanks and keeps last of a duplicate key");
+    Check(loaded.PendingGameListActions[0].Key == "A|1" && loaded.PendingGameListActions[0].Action == GameListAction.Compress, "last duplicate wins");
+
+    string path = Path.Combine(Path.GetTempPath(), "lzxtest-" + Guid.NewGuid().ToString("N") + ".json");
+    try
+    {
+        var save = new RunState();
+        save.SetGameListAction(@"D:\Steam|220", GameListAction.Decompress);
+        AtomicJson.Save(path, save);
+        var back = RunState.Normalize(AtomicJson.Load(path, () => new RunState()));
+        Check(back.HasGameListAction(@"d:\steam|220", GameListAction.Decompress), "round trip");
+        Check(File.ReadAllText(path).Contains("\"Decompress\""), "action stored as string");
+    }
+    finally
+    {
+        foreach (var f in new[] { path, path + ".bak", path + ".tmp" }) File.Delete(f);
+    }
 }

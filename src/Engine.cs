@@ -45,8 +45,15 @@ internal sealed partial class Engine : IDisposable
 
     private void LogResumeState()
     {
-        if (_state.ActiveRun == RunKind.None) return;
+        if (_state.ActiveRun == RunKind.None)
+        {
+            if (_state.PendingGameListActions.Count > 0)
+                Log.Write($"Resuming {_state.PendingGameListActions.Count} Exclusion list action(s) from the previous session.");
+            return;
+        }
         string queued = _state.PendingTriggerKeys.Count > 0 ? $"; {_state.PendingTriggerKeys.Count} Steam update(s) queued" : "";
+        if (_state.PendingGameListActions.Count > 0)
+            queued += $"; {_state.PendingGameListActions.Count} Exclusion list action(s) queued";
         if (!_state.HasPassStartSnapshot)
             Log.Write($"Pass in progress ({_state.ActiveRun}) found in state with no start snapshot; it will be reset from scratch with a fresh snapshot{queued}.");
         else
@@ -69,15 +76,19 @@ internal sealed partial class Engine : IDisposable
     public void ApplySettings(AppSettings s)
     {
         bool watchTurnedOn;
+        List<string> addedExclusions;
+        s.ExcludedGames = AppSettings.NormalizeKeys(s.ExcludedGames);
         lock (_lock)
         {
             watchTurnedOn = s.WatchSteamUpdates && !_settings.WatchSteamUpdates && _state.ActiveRun == RunKind.None;
+            addedExclusions = s.ExcludedGames.Where(k => !_settings.IsGameExcluded(k)).ToList();
             _settings = s;
         }
         _monitor.TreatFullscreenAsGame = s.TreatFullscreenAsGame;
         if (s.StartWithWindows is bool auto) Integration.SetAutoStart(auto);
         s.Save();
         Log.Write("Settings saved.");
+        if (addedExclusions.Count > 0) QueueNewExclusions(addedExclusions);
         ThreadPool.QueueUserWorkItem(_ =>
         {
             RefreshLibraries();

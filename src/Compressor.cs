@@ -5,6 +5,8 @@ namespace SteamLZXTray;
 
 internal enum CompressResult { Compressed, InUse, NotBeneficial, Failed, Retryable, Gone }
 
+internal enum DecompressResult { Removed, NotCompressed, InUse, Failed, Retryable, Gone }
+
 internal readonly struct FileEntry
 {
     public readonly string Name;
@@ -98,7 +100,7 @@ internal static class FileOps
                 Marshal.SizeOf<Native.WOF_FILE_LZX_INPUT>(), IntPtr.Zero, 0, out _, IntPtr.Zero);
             err = ok ? 0 : Marshal.GetLastWin32Error();
 
-            // Restore original timestamps so backup tools (Kopia) see no change.
+            // Restore original timestamps so last-modified times stay the same.
             // After SetFileTime on a handle, NTFS will not auto-update those times on close.
             if (haveTimes) Native.SetFileTime(h, ref ct, ref at, ref wt);
 
@@ -136,5 +138,59 @@ internal static class FileOps
         }
         saved = after >= 0 ? size - after : 0;
         return CompressResult.Compressed;
+    }
+
+    /// <summary>Remove WOF backing from a file (same as compact /u). Preserves timestamps.</summary>
+    public static DecompressResult DecompressWof(string path, out string detail)
+    {
+        detail = "";
+        string lp = Native.Long(path);
+
+        SafeFileHandle h = Native.CreateFileW(lp, Native.GENERIC_READ | Native.GENERIC_WRITE, Native.FILE_SHARE_NONE,
+            IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
+        int err = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+        if (h.IsInvalid && err == Native.ERROR_ACCESS_DENIED)
+        {
+            h.Dispose();
+            h = Native.CreateFileW(lp, Native.GENERIC_READ | Native.FILE_WRITE_ATTRIBUTES, Native.FILE_SHARE_NONE,
+                IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
+            err = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+        }
+        using (h)
+        {
+            if (h.IsInvalid)
+            {
+                detail = $"open failed (Win32 {err})";
+                return err switch
+                {
+                    Native.ERROR_SHARING_VIOLATION or Native.ERROR_LOCK_VIOLATION or Native.ERROR_USER_MAPPED_FILE => DecompressResult.InUse,
+                    Native.ERROR_FILE_NOT_FOUND or Native.ERROR_PATH_NOT_FOUND => DecompressResult.Gone,
+                    Native.ERROR_ACCESS_DENIED => DecompressResult.Failed,
+                    _ => DecompressResult.Retryable,
+                };
+            }
+
+            bool haveTimes = Native.GetFileTime(h, out long ct, out long at, out long wt);
+            bool ok = Native.DeviceIoControl(h, Native.FSCTL_DELETE_EXTERNAL_BACKING, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
+            err = ok ? 0 : Marshal.GetLastWin32Error();
+            if (haveTimes) Native.SetFileTime(h, ref ct, ref at, ref wt);
+            if (!ok)
+            {
+                // Not a WOF file, or already unpacked: treat as done.
+                if (err is Native.ERROR_INVALID_FUNCTION or Native.ERROR_NOT_SUPPORTED)
+                {
+                    detail = "not compressed";
+                    return DecompressResult.NotCompressed;
+                }
+                detail = $"FSCTL_DELETE_EXTERNAL_BACKING failed (Win32 {err})";
+                return err switch
+                {
+                    Native.ERROR_SHARING_VIOLATION or Native.ERROR_LOCK_VIOLATION or Native.ERROR_USER_MAPPED_FILE => DecompressResult.InUse,
+                    Native.ERROR_FILE_NOT_FOUND or Native.ERROR_PATH_NOT_FOUND => DecompressResult.Gone,
+                    _ => DecompressResult.Retryable,
+                };
+            }
+            return DecompressResult.Removed;
+        }
     }
 }

@@ -30,6 +30,11 @@ internal sealed class AppSettings
     public List<string> CustomFolders { get; set; } = new();
     /// <summary>Drive letters never touched. Empty by default; add drives manually in Settings.</summary>
     public List<string> ExcludedDrives { get; set; } = new();
+    /// <summary>
+    /// Stable keys of games and custom folders that must not be compressed (Steam: libraryPath|appid;
+    /// custom folder: the folder path). Missing or null in older files means none.
+    /// </summary>
+    public List<string> ExcludedGames { get; set; } = new();
 
     public static AppSettings Load(Action<string>? log)
     {
@@ -38,6 +43,7 @@ internal sealed class AppSettings
         s.DailyTime ??= "03:00";
         s.CustomFolders ??= new();
         s.ExcludedDrives ??= new();
+        s.ExcludedGames = NormalizeKeys(s.ExcludedGames);
         return s;
     }
 
@@ -75,5 +81,66 @@ internal sealed class AppSettings
         if (path.Length < 2 || path[1] != ':') return false;
         string drive = char.ToUpperInvariant(path[0]) + ":";
         return ExcludedDrives.Any(x => x.Trim().TrimEnd('\\').Equals(drive, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public bool IsGameExcluded(string key) =>
+        !string.IsNullOrEmpty(key) && ExcludedGames.Any(x => x.Equals(key, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// A Steam exclusion key is "libraryPath|appid" (appid is digits). Custom-folder keys are paths and do not match.
+    /// </summary>
+    internal static bool IsSteamExclusionKey(string key)
+    {
+        int i = key.LastIndexOf('|');
+        if (i <= 0 || i == key.Length - 1) return false;
+        for (int n = i + 1; n < key.Length; n++)
+            if (!char.IsAsciiDigit(key[n])) return false;
+        return true;
+    }
+
+    internal static string? SteamKeyLibraryPath(string key)
+    {
+        if (!IsSteamExclusionKey(key)) return null;
+        return key[..key.LastIndexOf('|')];
+    }
+
+    internal static List<string> NormalizeKeys(List<string>? keys)
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (keys == null) return list;
+        foreach (var raw in keys)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string k = raw.Trim();
+            if (seen.Add(k)) list.Add(k);
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Saved exclusion keys that should be dropped: an uninstalled Steam game (its library was catalogued and
+    /// the ACF is gone) or a custom folder that no longer exists. Steam keys are kept when Steam itself was
+    /// not found, or when that library could not be catalogued (for example a drive that is offline).
+    /// </summary>
+    internal static List<string> KeysToPrune(
+        IEnumerable<string> saved,
+        IReadOnlySet<string> keepKeys,
+        IReadOnlySet<string> cataloguedSteamLibraries,
+        bool steamFound)
+    {
+        var remove = new List<string>();
+        foreach (var key in saved)
+        {
+            if (keepKeys.Contains(key)) continue;
+            if (IsSteamExclusionKey(key))
+            {
+                if (!steamFound) continue;
+                string? lib = SteamKeyLibraryPath(key);
+                if (lib == null || !cataloguedSteamLibraries.Contains(lib)) continue;
+            }
+            remove.Add(key);
+        }
+        return remove;
     }
 }
