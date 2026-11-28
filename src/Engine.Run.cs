@@ -150,7 +150,7 @@ internal sealed partial class Engine
         foreach (var l in libs.Where(l => l.Supported)) _monitor.WatchDrive(l.VolumeRoot);
         lock (_lock)
         {
-            foreach (var lib in libs) lib.CompletedCount = units.Count(u => u.Library == lib && IsUnitLogged(u));
+            foreach (var lib in libs) lib.CompletedCount = units.Count(u => u.Library == lib && IsCompletedForDisplay(u));
             _libraries = libs;
         }
         LibrariesChanged?.Invoke();
@@ -238,7 +238,7 @@ internal sealed partial class Engine
     /// </summary>
     private void RestartPassWithoutSnapshot()
     {
-        Log.Write("Resuming a pass with no saved start snapshot; resetting this pass from scratch (skip list cleared, this-pass progress cleared, game log kept but not used to skip games) and taking a fresh snapshot.");
+        Log.Write("Resuming a pass with no saved start snapshot; resetting this pass from scratch (skip list cleared, this-pass progress and shown completed counts cleared, game log kept but not used to skip games or to show completed counts) and taking a fresh snapshot.");
         _skip.Clear();
         var snapshot = CaptureSteamSnapshot(Settings);
         lock (_lock)
@@ -267,6 +267,27 @@ internal sealed partial class Engine
         return _gameLog.Folders.ContainsKey(u.Key);
     }
 
+    /// <summary>
+    /// Units that should show as done in the UI. During a legacy reset pass this is only games
+    /// finished after the reset (the game log is still kept for history).
+    /// Caller holds _lock.
+    /// </summary>
+    private bool IsCompletedForDisplay(WorkUnit u)
+    {
+        DateTime completed;
+        if (u.Acf != null)
+        {
+            if (!_gameLog.Steam.TryGetValue(u.Key, out var e) || e.BuildId != u.Acf.BuildId) return false;
+            completed = e.CompletedUtc;
+        }
+        else
+        {
+            if (!_gameLog.Folders.TryGetValue(u.Key, out var e)) return false;
+            completed = e.CompletedUtc;
+        }
+        return RunState.CountsForDisplay(_state.IgnoreGameLogForPass, _state.RunStartedUtc, completed);
+    }
+
     private bool IsUnitCompleteVerified(WorkUnit u)
     {
         if (u.Acf != null)
@@ -293,7 +314,7 @@ internal sealed partial class Engine
             }
             lock (_lock)
             {
-                if (!IsUnitLogged(u)) BumpCompleted(u);
+                if (!IsCompletedForDisplay(u)) BumpCompleted(u);
                 _gameLog.Steam[u.Key] = new GameLogEntry { Name = u.DisplayName, BuildId = now.BuildId, Library = u.Library.Path, CompletedUtc = DateTime.UtcNow };
                 _gameLog.Save();
             }
@@ -303,7 +324,7 @@ internal sealed partial class Engine
             var (mt, count) = Signature(u);
             lock (_lock)
             {
-                if (!IsUnitLogged(u)) BumpCompleted(u);
+                if (!IsCompletedForDisplay(u)) BumpCompleted(u);
                 _gameLog.Folders[u.Key] = new FolderLogEntry { LatestMtimeTicks = mt, FileCount = count, CompletedUtc = DateTime.UtcNow };
                 _gameLog.Save();
             }

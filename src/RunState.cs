@@ -48,6 +48,15 @@ internal sealed class RunState
     }
 
     public void Save() => AtomicJson.Save(AppPaths.State, this);
+
+    /// <summary>
+    /// Whether a game-log completion should show in the Status "Compressed" counts.
+    /// During a legacy no-snapshot reset pass (IgnoreGameLogForPass), only completions
+    /// after the reset count, so the displayed totals restart at 0. The game log itself is kept.
+    /// </summary>
+    internal static bool CountsForDisplay(bool ignoreGameLogForPass, DateTime? runStartedUtc, DateTime completedUtc) =>
+        !ignoreGameLogForPass || (runStartedUtc != null && completedUtc > runStartedUtc.Value);
+
 }
 
 /// <summary>Install-state fingerprint of one Steam game (buildid, LastUpdated, SizeOnDisk, StateFlags), stored in state.json.</summary>

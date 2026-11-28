@@ -22,7 +22,7 @@ internal sealed partial class Engine
             var units = LibraryDiscovery.BuildUnits(libs);
             lock (_lock)
                 foreach (var lib in libs)
-                    lib.CompletedCount = units.Count(u => u.Library == lib && IsUnitLogged(u));
+                    lib.CompletedCount = units.Count(u => u.Library == lib && IsCompletedForDisplay(u));
             foreach (var lib in libs)
                 Log.Write($"Library [{lib.Kind}] {lib.Path}: {lib.Status}" + (lib.Supported ? $" ({lib.UnitCount} units, {lib.CompletedCount} done)" : ""));
             _monitor.SetGameRoots(libs.Select(l => l.WalkRoot));

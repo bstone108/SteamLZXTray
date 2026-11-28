@@ -23,6 +23,11 @@ internal sealed class Updater : IDisposable
     private readonly SemaphoreSlim _busy = new(1, 1);
     private readonly object _lock = new();
     private string _lastResult = "not checked yet";
+    // Staged update: downloaded and verified, waiting for the main window to close before installing.
+    private volatile bool _uiOpen;
+    private string? _stagedTag;
+    private string? _stagedExe;
+    private int _launchStarted;
 
     public static string UpdatesDir => Path.Combine(AppPaths.Dir, "updates");
 
@@ -44,6 +49,17 @@ internal sealed class Updater : IDisposable
         _settings = settings;
         NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
         _timer = new System.Threading.Timer(_ => _ = CheckAsync(manual: false, forceInstall: false), null, FirstDelay, Interval);
+    }
+
+    /// <summary>True while the main window is visible. Closing it applies a staged auto-update.</summary>
+    public bool UiOpen
+    {
+        get => _uiOpen;
+        set
+        {
+            _uiOpen = value;
+            if (!value) _ = Task.Run(() => TryLaunchStaged(forceInstall: false));
+        }
     }
 
     private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
@@ -183,7 +199,7 @@ internal sealed class Updater : IDisposable
                 return tag;
             }
 
-            await DownloadVerifyAndLaunch(http, tag, exeUrl, sumsUrl);
+            await DownloadVerifyAndLaunch(http, tag, exeUrl, sumsUrl, forceInstall);
             return tag;
         }
         catch (Exception ex) when (IsNoNetwork(ex))
@@ -200,39 +216,86 @@ internal sealed class Updater : IDisposable
         finally { _busy.Release(); }
     }
 
-    private async Task DownloadVerifyAndLaunch(HttpClient http, string tag, string exeUrl, string sumsUrl)
+    private async Task DownloadVerifyAndLaunch(HttpClient http, string tag, string exeUrl, string sumsUrl, bool forceInstall)
     {
         string dir = Path.Combine(UpdatesDir, tag.TrimStart('v', 'V'));
         Directory.CreateDirectory(dir);
         string exe = Path.Combine(dir, "SteamLZXTray.exe");
         string sums = Path.Combine(dir, "SHA256SUMS.txt");
-        Log.Write($"Downloading update {tag} to {dir}");
-        SetProgress($"downloading {tag}...");
-        await Download(http, sumsUrl, sums);
-        await Download(http, exeUrl, exe);
 
-        string? expected = null;
+        // Reuse a previously staged, already-verified copy when it still matches SHA256SUMS.
+        if (!TryVerifyStaged(exe, sums, out var actual, out _))
+        {
+            Log.Write($"Downloading update {tag} to {dir}");
+            SetProgress($"downloading {tag}...");
+            await Download(http, sumsUrl, sums);
+            await Download(http, exeUrl, exe);
+            SetProgress($"verifying {tag}...");
+            if (!TryVerifyStaged(exe, sums, out actual, out var expected))
+            {
+                try { Directory.Delete(dir, true); } catch (Exception ex) { Log.Write("Could not delete bad download: " + ex.Message); }
+                SetResult($"{tag} download FAILED verification (expected {expected ?? "none"}, got {actual}); deleted, not installed");
+                return;
+            }
+        }
+
+        lock (_lock) { _stagedTag = tag; _stagedExe = exe; }
+        if (!forceInstall && _uiOpen)
+        {
+            SetResult($"{tag} staged; will install when the window is closed");
+            return;
+        }
+        LaunchStaged(exe, tag);
+    }
+
+    /// <summary>Apply a staged update if the window is closed (or when the user explicitly asked to install).</summary>
+    private void TryLaunchStaged(bool forceInstall)
+    {
+        string? tag, exe;
+        lock (_lock) { tag = _stagedTag; exe = _stagedExe; }
+        if (tag == null || exe == null) return;
+        if (!forceInstall)
+        {
+            if (_uiOpen) return;
+            if (!_settings().AutoInstallUpdates) return;
+        }
+        if (!File.Exists(exe)) return;
+        LaunchStaged(exe, tag);
+    }
+
+    private void LaunchStaged(string exe, string tag)
+    {
+        if (Interlocked.Exchange(ref _launchStarted, 1) == 1) return; // already launching (window-close vs check race)
+        try
+        {
+            SetResult($"{tag} downloaded and verified; installing");
+            InstallStarting?.Invoke(tag);
+            var psi = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) ?? UpdatesDir };
+            psi.ArgumentList.Add("--update");
+            Process.Start(psi);
+            // The launched installer signals this instance to save state and exit.
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Exchange(ref _launchStarted, 0);
+            SetResult($"{tag} staged, but the installer could not be started: {ex.Message}");
+        }
+    }
+
+    /// <summary>True if exe + SHA256SUMS.txt are present and the hash matches.</summary>
+    private static bool TryVerifyStaged(string exe, string sums, out string actual, out string? expected)
+    {
+        actual = "";
+        expected = null;
+        if (!File.Exists(exe) || !File.Exists(sums)) return false;
         foreach (var line in File.ReadAllLines(sums))
         {
             var parts = line.Trim().Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length == 2 && parts[1].TrimStart('*').Trim().Equals("SteamLZXTray.exe", StringComparison.OrdinalIgnoreCase))
                 expected = parts[0].Trim().ToLowerInvariant();
         }
-        SetProgress($"verifying {tag}...");
-        string actual;
         using (var fs = File.OpenRead(exe)) actual = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
-        if (expected == null || expected.Length != 64 || actual != expected)
-        {
-            try { Directory.Delete(dir, true); } catch (Exception ex) { Log.Write("Could not delete bad download: " + ex.Message); }
-            SetResult($"{tag} download FAILED verification (expected {expected ?? "none"}, got {actual}); deleted, not installed");
-            return;
-        }
-        SetResult($"{tag} downloaded and verified (SHA256 {actual}); installing");
-        InstallStarting?.Invoke(tag);
-        var psi = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = dir };
-        psi.ArgumentList.Add("--update");
-        Process.Start(psi);
-        // The launched installer signals this instance to save state and exit.
+        return expected != null && expected.Length == 64 && actual == expected;
     }
 
     private static async Task Download(HttpClient http, string url, string path)

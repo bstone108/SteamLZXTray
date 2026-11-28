@@ -143,6 +143,7 @@ internal sealed class MainForm : Form
         _timer.Tick += (_, _) => RefreshStatus();
         VisibleChanged += (_, _) =>
         {
+            if (Updater != null) Updater.UiOpen = Visible;
             if (Visible) { LoadSettingsToUi(); _lastLibRows = -1; RefreshLibraries(); RefreshStatus(); _timer.Start(); }
             else _timer.Stop();
         };

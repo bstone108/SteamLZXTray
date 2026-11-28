@@ -14,6 +14,7 @@ var tests = new (string Name, Action Body)[]
     ("AppSettings tolerates nulls and parses DailyTime", SettingsNullsAndDailyTime),
     ("StartWithWindows: missing key stays unset; explicit true/false round-trip", StartWithWindowsLoad),
     ("StartWithWindows defaults on only for a genuine first install", AutoStartPolicy),
+    ("Legacy reset pass: displayed completed counts restart", CompletedCountsForDisplay),
     ("GameLog tolerates nulls and is case-insensitive", GameLogLoads),
     ("VDF parser reads appmanifest and libraryfolders", VdfParses),
     ("Fmt.Bytes", FmtBytes),
@@ -242,6 +243,18 @@ static void AutoStartPolicy()
         Check(!AppSettings.IsFreshInstall(settings, state), "state.json.bak present");
     }
     finally { Directory.Delete(dir, true); }
+}
+
+static void CompletedCountsForDisplay()
+{
+    var started = new DateTime(2026, 11, 28, 22, 33, 41, DateTimeKind.Utc);
+    var before = started.AddHours(-6);
+    var after = started.AddMinutes(5);
+    Check(RunState.CountsForDisplay(false, started, before), "normal pass still shows older log entries");
+    Check(!RunState.CountsForDisplay(true, started, before), "reset pass hides completions from before the reset");
+    Check(RunState.CountsForDisplay(true, started, after), "reset pass shows completions after the reset");
+    Check(!RunState.CountsForDisplay(true, null, after), "reset pass with no start time shows none");
+    Check(!RunState.CountsForDisplay(true, started, started), "completion exactly at reset time does not count");
 }
 
 static void GameLogLoads()
