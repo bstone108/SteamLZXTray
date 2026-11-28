@@ -39,8 +39,10 @@ internal static class Program
             using var exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Installer.ExitEventName);
             Log.Write($"=== Steam LZX Tray {AppInfo.Version} starting from {Installer.CurrentExe} (args: {string.Join(' ', args)}) ===");
 
+            bool freshInstall = AppSettings.IsFreshInstall();
             var settings = AppSettings.Load(Log.Write);
-            Integration.RepairAutoStart();
+            Integration.ApplyAutoStart(settings, freshInstall);
+            if (freshInstall) settings.Save();
             Integration.ApplyShortcutSetting(settings.StartMenuShortcut);
 
             using var ctx = new TrayContext(settings, showEvent, exitEvent, postInstall);

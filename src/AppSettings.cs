@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace SteamLZXTray;
 
 internal enum ScheduleMode { Daily, Interval, ManualOnly }
@@ -18,6 +20,13 @@ internal sealed class AppSettings
     public bool AutoInstallUpdates { get; set; } = true;
     /// <summary>Canonical Start Menu shortcut (on by default).</summary>
     public bool StartMenuShortcut { get; set; } = true;
+    /// <summary>
+    /// Start with Windows (HKCU Run). Null means the file has no key (every build through v2026.11.28.03):
+    /// do not add or remove the Run entry; keep whatever is already there. Explicit true or false is honored.
+    /// Omitted when null so existing files stay unchanged until the user toggles the checkbox or a fresh install writes it.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? StartWithWindows { get; set; }
     public List<string> CustomFolders { get; set; } = new();
     /// <summary>Drive letters never touched. Empty by default; add drives manually in Settings.</summary>
     public List<string> ExcludedDrives { get; set; } = new();
@@ -33,6 +42,30 @@ internal sealed class AppSettings
     }
 
     public void Save() => AtomicJson.Save(AppPaths.Settings, this);
+
+    /// <summary>
+    /// Genuine first install: no settings.json or state.json (or their .bak files) from a previous run.
+    /// That's the only case where Start with Windows defaults to on.
+    /// </summary>
+    public static bool IsFreshInstall() => IsFreshInstall(AppPaths.Settings, AppPaths.State);
+
+    /// <summary>Same rule, with explicit paths so tests don't touch the real app data folder.</summary>
+    internal static bool IsFreshInstall(string settingsPath, string statePath) =>
+        !ExistsOrBackup(settingsPath) && !ExistsOrBackup(statePath);
+
+    private static bool ExistsOrBackup(string path) => File.Exists(path) || File.Exists(path + ".bak");
+
+    /// <summary>What to do with the HKCU Run entry given a first-install flag and the saved setting (null = key missing).</summary>
+    internal enum AutoStartAction { Enable, Disable, RepairPathOnly }
+
+    /// <summary>
+    /// Fresh install → enable. Explicit saved true/false → match it. Missing key on an existing install →
+    /// leave the Run entry as-is and only rewrite the path if it's already on.
+    /// </summary>
+    internal static AutoStartAction DecideAutoStart(bool freshInstall, bool? saved) =>
+        freshInstall || saved == true ? AutoStartAction.Enable
+        : saved == false ? AutoStartAction.Disable
+        : AutoStartAction.RepairPathOnly;
 
     /// <summary>Configured daily start time; 03:00 if <see cref="DailyTime"/> can't be parsed.</summary>
     public TimeSpan DailyTimeOfDay() => TimeSpan.TryParse(DailyTime, out var tod) ? tod : TimeSpan.FromHours(3);

@@ -66,8 +66,11 @@ internal static class Installer
             var settings = AppSettings.Load(Log.Write);
             Integration.ApplyShortcutSetting(settings.StartMenuShortcut);
 
-            // 4. Autostart: if on, rewrite the one fixed Run value to the install path.
-            if (Integration.IsAutoStartEnabled()) Integration.SetAutoStart(true);
+            // 4. Autostart: enable only on a genuine first install (no settings or state yet).
+            // An upgrade leaves the Run entry as-is, except rewriting the path if it's already on.
+            bool freshInstall = AppSettings.IsFreshInstall();
+            Integration.ApplyAutoStart(settings, freshInstall);
+            if (freshInstall) settings.Save();
 
             // 5. Start the installed copy and exit.
             var psi = new ProcessStartInfo(InstallPath)

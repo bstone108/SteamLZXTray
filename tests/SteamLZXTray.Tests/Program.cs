@@ -12,6 +12,8 @@ var tests = new (string Name, Action Body)[]
     ("SteamGameState.SameAs ignores Name only", SameAsFields),
     ("AppSettings JSON property names are unchanged", SettingsPropertyNames),
     ("AppSettings tolerates nulls and parses DailyTime", SettingsNullsAndDailyTime),
+    ("StartWithWindows: missing key stays unset; explicit true/false round-trip", StartWithWindowsLoad),
+    ("StartWithWindows defaults on only for a genuine first install", AutoStartPolicy),
     ("GameLog tolerates nulls and is case-insensitive", GameLogLoads),
     ("VDF parser reads appmanifest and libraryfolders", VdfParses),
     ("Fmt.Bytes", FmtBytes),
@@ -181,6 +183,65 @@ static void SettingsNullsAndDailyTime()
     Check(s.IsExcluded(@"E:\Games") && !s.IsExcluded(@"D:\Games"), "IsExcluded");
     Check(new AppSettings { DailyTime = "garbage" }.DailyTimeOfDay() == TimeSpan.FromHours(3), "bad DailyTime falls back to 03:00");
     Check(s.WatchSteamUpdates && s.AutoInstallUpdates, "missing properties keep defaults");
+}
+
+static void StartWithWindowsLoad()
+{
+    var missing = LoadJson("""{ "CpuThresholdPercent": 50, "StartMenuShortcut": true }""", () => new AppSettings());
+    Check(missing.StartWithWindows == null, "older settings.json has no key, must not default to true");
+
+    var off = LoadJson("""{ "StartWithWindows": false }""", () => new AppSettings());
+    Check(off.StartWithWindows == false, "explicit false");
+
+    var on = LoadJson("""{ "StartWithWindows": true }""", () => new AppSettings());
+    Check(on.StartWithWindows == true, "explicit true");
+
+    // Saving a settings object that never had the key must not invent it (upgrade must not rewrite the file to true).
+    string path = TempFile("""{ "CpuThresholdPercent": 40 }""");
+    try
+    {
+        var s = AtomicJson.Load(path, () => new AppSettings());
+        Check(s.StartWithWindows == null, "load");
+        s.CpuThresholdPercent = 41;
+        AtomicJson.Save(path, s);
+        string text = File.ReadAllText(path);
+        Check(!text.Contains("StartWithWindows"), "null is omitted on save:\n" + text);
+        Check(text.Contains("41"), "other fields still saved");
+    }
+    finally
+    {
+        foreach (var f in new[] { path, path + ".bak", path + ".tmp" }) File.Delete(f);
+    }
+}
+
+static void AutoStartPolicy()
+{
+    Check(AppSettings.DecideAutoStart(freshInstall: true, saved: null) == AppSettings.AutoStartAction.Enable, "fresh, no key");
+    Check(AppSettings.DecideAutoStart(freshInstall: true, saved: false) == AppSettings.AutoStartAction.Enable, "fresh wins over a leftover value");
+    Check(AppSettings.DecideAutoStart(freshInstall: false, saved: true) == AppSettings.AutoStartAction.Enable, "explicit true");
+    Check(AppSettings.DecideAutoStart(freshInstall: false, saved: false) == AppSettings.AutoStartAction.Disable, "explicit false");
+    Check(AppSettings.DecideAutoStart(freshInstall: false, saved: null) == AppSettings.AutoStartAction.RepairPathOnly, "upgrade, no key: do not add or remove");
+
+    string dir = Path.Combine(Path.GetTempPath(), "lzxtest-fresh-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        string settings = Path.Combine(dir, "settings.json");
+        string state = Path.Combine(dir, "state.json");
+        Check(AppSettings.IsFreshInstall(settings, state), "empty folder is a first install");
+        File.WriteAllText(settings, "{}");
+        Check(!AppSettings.IsFreshInstall(settings, state), "settings.json present");
+        File.Delete(settings);
+        File.WriteAllText(settings + ".bak", "{}");
+        Check(!AppSettings.IsFreshInstall(settings, state), "settings.json.bak present");
+        File.Delete(settings + ".bak");
+        File.WriteAllText(state, "{}");
+        Check(!AppSettings.IsFreshInstall(settings, state), "state.json present");
+        File.Delete(state);
+        File.WriteAllText(state + ".bak", "{}");
+        Check(!AppSettings.IsFreshInstall(settings, state), "state.json.bak present");
+    }
+    finally { Directory.Delete(dir, true); }
 }
 
 static void GameLogLoads()

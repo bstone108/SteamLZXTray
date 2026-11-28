@@ -113,7 +113,13 @@ internal sealed class MainForm : Form
         _chkAutostart.CheckedChanged += (_, _) =>
         {
             if (_loadingUi) return;
-            try { Integration.SetAutoStart(_chkAutostart.Checked); }
+            try
+            {
+                Integration.SetAutoStart(_chkAutostart.Checked);
+                var cur = _engine.Settings;
+                cur.StartWithWindows = _chkAutostart.Checked;
+                cur.Save();
+            }
             catch (Exception ex) { MessageBox.Show(this, "Could not change autostart: " + ex.Message, Text); }
             ReflectIntegration();
         };
@@ -421,6 +427,7 @@ internal sealed class MainForm : Form
             WatchSteamUpdates = _chkWatch.Checked,
             TreatFullscreenAsGame = _chkFullscreen.Checked,
             StartMenuShortcut = _chkShortcut.Checked,
+            StartWithWindows = _chkAutostart.Checked,
             AutoInstallUpdates = _chkAutoUpdate.Checked,
             ExcludedDrives = ParseDrives(_txtExcluded.Text),
             CustomFolders = _lstCustom.Items.Cast<string>().ToList(),

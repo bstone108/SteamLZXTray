@@ -75,6 +75,7 @@ internal sealed partial class Engine : IDisposable
             _settings = s;
         }
         _monitor.TreatFullscreenAsGame = s.TreatFullscreenAsGame;
+        if (s.StartWithWindows is bool auto) Integration.SetAutoStart(auto);
         s.Save();
         Log.Write("Settings saved.");
         ThreadPool.QueueUserWorkItem(_ =>

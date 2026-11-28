@@ -29,7 +29,26 @@ internal static class Integration
         Log.Write(enable ? $"Autostart enabled: {RunCommand}" : "Autostart disabled.");
     }
 
-    /// <summary>On launch: if autostart is on but points at an old exe path, rewrite the same value.</summary>
+    /// <summary>Apply <see cref="AppSettings.DecideAutoStart"/> to the registry. On a fresh install, also records StartWithWindows = true.</summary>
+    public static void ApplyAutoStart(AppSettings settings, bool freshInstall)
+    {
+        try
+        {
+            var action = AppSettings.DecideAutoStart(freshInstall, settings.StartWithWindows);
+            if (action == AppSettings.AutoStartAction.Enable)
+            {
+                if (freshInstall) settings.StartWithWindows = true;
+                SetAutoStart(true);
+            }
+            else if (action == AppSettings.AutoStartAction.Disable)
+                SetAutoStart(false);
+            else
+                RepairAutoStart();
+        }
+        catch (Exception ex) { Log.Write("Autostart update failed: " + ex.Message); }
+    }
+
+    /// <summary>On launch: if autostart is on but points at an old exe path, rewrite the same value. Never adds or removes the entry.</summary>
     public static void RepairAutoStart()
     {
         try
