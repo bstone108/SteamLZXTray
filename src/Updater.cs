@@ -191,7 +191,7 @@ internal sealed class Updater : IDisposable
             var remote = Versions.Parse(tag);
             var local = RunningVersion;
             if (remote == null) { SetResult($"latest tag '{tag}' is not a 4-part version; ignored"); return null; }
-            if (remote <= local) { SetResult($"up to date ({AppInfo.Version}; latest {tag})"); CleanupUpdates(); return null; }
+            if (remote <= local) { SetResult($"up to date ({AppInfo.Version}; latest {tag})"); CleanupLeftovers(); return null; }
             if (RequiredVersion is Version need && remote < need)
             { SetResult($"latest release {tag} is older than {Versions.Format(need)}, which the data needs; not installing"); return null; }
 
@@ -525,21 +525,9 @@ internal sealed class Updater : IDisposable
         return s.Length > 0 ? s : "dev";
     }
 
-    /// <summary>Remove old downloads (best effort; the installer that ran from there has exited by now).</summary>
-    public static void CleanupUpdates()
-    {
-        try
-        {
-            if (!Directory.Exists(UpdatesDir)) return;
-            foreach (var d in Directory.GetDirectories(UpdatesDir))
-            {
-                var v = Versions.Parse(Path.GetFileName(d));
-                if (v == null || v <= RunningVersion)
-                    try { Directory.Delete(d, true); } catch { /* still in use; next time */ }
-            }
-        }
-        catch { }
-    }
+
+    /// <summary>Remove old binaries and staged copies (see <see cref="LeftoverCleanup"/>). True if something was still in use.</summary>
+    public static bool CleanupLeftovers() => LeftoverCleanup.RunForApp(Installer.InstallDir, UpdatesDir, RunningVersion).InUse > 0;
 
     public void Dispose()
     {

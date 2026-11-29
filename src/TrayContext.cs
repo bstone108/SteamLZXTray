@@ -85,6 +85,20 @@ internal sealed class TrayContext : ApplicationContext, IUpdateHost, IInstanceLi
 
         if (updateNow) UpdateNow();
 
+        // Right after an update (and on every start): remove old binaries and staged copies. Delayed so the installer that
+        // started us has exited; anything still in use is retried once more later.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(20));
+                if (!Updater.CleanupLeftovers()) return;
+                await Task.Delay(TimeSpan.FromMinutes(2));
+                Updater.CleanupLeftovers();
+            }
+            catch (Exception ex) { Log.Write("Cleanup failed: " + ex.Message); }
+        });
+
         if (postInstall != null)
         {
             bool updated = postInstall.Equals("update", StringComparison.OrdinalIgnoreCase);

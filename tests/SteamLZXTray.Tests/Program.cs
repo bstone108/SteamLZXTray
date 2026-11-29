@@ -51,6 +51,7 @@ var tests = new (string Name, Action Body)[]
     ("Data guard: unstamped or older data is writable and gets stamped; never lowered", DataGuardOlderData),
     ("Data guard: data from a newer version is never written, reported once", DataGuardNewerData),
     ("Data guard: update handoff (old exits, new stamps) never trips the old or the new copy", DataGuardHandoffNoFalseTrip),
+    ("Cleanup after an update: old/current update folders, installer leftovers and old extraction folders go; newer staged, data and current stay", LeftoverCleanupRules),
 };
 
 int failed = 0;
@@ -944,6 +945,52 @@ static void DataGuardHandoffNoFalseTrip()
         Check(File.ReadAllText(state).Contains("2"), "new copy writes");
     }
     finally { DataGuard.Configure(Path.GetTempPath(), null); Directory.Delete(dir, true); }
+}
+
+static void LeftoverCleanupRules()
+{
+    string root = Path.Combine(Path.GetTempPath(), "lzxclean-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        string install = Path.Combine(root, "Programs", "SteamLZXTray");
+        string data = Path.Combine(root, "SteamLZXTray");
+        string updates = Path.Combine(data, "updates");
+        string extract = Path.Combine(root, "Temp", ".net", "SteamLZXTray");
+        void Make(string path, int bytes = 10) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllBytes(path, new byte[bytes]); }
+
+        Make(Path.Combine(install, "SteamLZXTray.exe"));
+        Make(Path.Combine(install, "SteamLZXTray.exe.new"));
+        Make(Path.Combine(install, "SteamLZXTray.exe.old"));
+        Make(Path.Combine(install, "notes.txt"));
+        Make(Path.Combine(updates, "2026.11.28.17", "SteamLZXTray.exe"));                // older download
+        Make(Path.Combine(updates, "2026.11.28.19", "SteamLZXTray.exe"));                // the version now installed
+        Make(Path.Combine(updates, "2026.11.28.19", "handoff.pending"));
+        Make(Path.Combine(updates, "2026.11.29.01", "SteamLZXTray.exe"));                // newer, pending: keep
+        Make(Path.Combine(updates, "2026.11.29.01", "handoff.pending"));
+        Make(Path.Combine(updates, "2026.11.29.02", "SteamLZXTray.exe"));                // newer, waiting for the user: keep
+        Make(Path.Combine(updates, "junk", "x.part"));
+        Make(Path.Combine(updates, "stray.part"));
+        foreach (var keep in new[] { "settings.json", "settings.json.bak", "state.json", "state.json.tmp", "gamelog.json", "skiplist", "data-version.txt", Path.Combine("logs", "SteamLZXTray.log") })
+            Make(Path.Combine(data, keep));
+        Make(Path.Combine(extract, "oldBuildA", "lib.dll"), 1000);
+        Make(Path.Combine(extract, "oldBuildB", "lib.dll"), 1000);
+        Make(Path.Combine(extract, "current", "lib.dll"), 1000);
+
+        var r = LeftoverCleanup.Run(install, updates, extract, new Version(2026, 11, 28, 19), Path.Combine(extract, "current"));
+
+        string[] gone = { Path.Combine(install, "SteamLZXTray.exe.new"), Path.Combine(install, "SteamLZXTray.exe.old"),
+            Path.Combine(updates, "2026.11.28.17"), Path.Combine(updates, "2026.11.28.19"), Path.Combine(updates, "junk"),
+            Path.Combine(updates, "stray.part"), Path.Combine(extract, "oldBuildA"), Path.Combine(extract, "oldBuildB") };
+        foreach (var g in gone) Check(!File.Exists(g) && !Directory.Exists(g), "should be removed: " + g);
+        string[] kept = { Path.Combine(install, "SteamLZXTray.exe"), Path.Combine(install, "notes.txt"),
+            Path.Combine(updates, "2026.11.29.01", "handoff.pending"), Path.Combine(updates, "2026.11.29.02", "SteamLZXTray.exe"),
+            Path.Combine(extract, "current", "lib.dll"), Path.Combine(data, "settings.json"), Path.Combine(data, "state.json.tmp"),
+            Path.Combine(data, "skiplist"), Path.Combine(data, "gamelog.json"), Path.Combine(data, "data-version.txt"), Path.Combine(data, "logs", "SteamLZXTray.log") };
+        foreach (var k in kept) Check(File.Exists(k), "should be kept: " + k);
+        Check(r.Removed.Count == gone.Length && r.InUse == 0 && r.Bytes >= 2000, $"result: {r.Removed.Count} removed, {r.Bytes} bytes, {r.InUse} in use");
+        Check(Directory.GetDirectories(extract).All(d => !Path.GetFileName(d).Contains(".del-")), "no renamed-aside folders left");
+    }
+    finally { try { Directory.Delete(root, true); } catch { } }
 }
 
 sealed class FakeLinkHost : IInstanceLinkHost
