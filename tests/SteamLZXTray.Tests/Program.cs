@@ -541,8 +541,9 @@ static void BaselineMigration()
     s.SetDecompressComplete("L|1");              // old Complete
     s.SetGameListAction("gone|9", GameListAction.Decompress);
     s.SetDecompressComplete("C:\\Folder");
-    Check(s.ApplyBaselineMigration(new[] { "L|1", "C:\\Folder", "l|1" }), "applies on a pre-baseline file");
-    Check(s.DataBaseline == RunState.CurrentDataBaseline, "baseline stamped");
+    var fx = StateMigrations.Apply(s, new[] { "L|1", "C:\\Folder", "l|1" });
+    Check(fx.Applied && fx.ResetGameLog && fx.ResetSkipList, "applies on a pre-baseline file and asks for the game-log and skip-list resets");
+    Check(s.DataBaseline == StateMigrations.Current, "baseline stamped");
     Check(s.GameSavings.Count == 0 && s.TotalSavings() == (0, 0), "inflated saved/lifetime counters reset");
     Check(s.CompletedDecompressKeys.Count == 0, "Complete flags reset");
     Check(s.PendingGameListActions.Count == 2 && s.IsDecompressPending("L|1") && s.IsDecompressPending("C:\\Folder"),
@@ -552,10 +553,18 @@ static void BaselineMigration()
           && s.PendingTriggerKeys.Count == 0 && s.RunFilesProcessed == 0 && s.RunBytesSaved == 0, "old pass and triggers dropped");
     Check(s.RunFullScanNow && !s.FullScanActive, "an immediate full scan is requested");
     Check(s.HasLastKnownSteamState && s.LastKnownSteamState["L|2"].BuildId == "7", "last known Steam state is kept (no re-trigger storm)");
+    // A file already at the current baseline is never touched, whatever it holds (no blanket wipe).
+    var current = new RunState { DataBaseline = StateMigrations.Current, FullScanActive = true };
+    current.GameSavings["K|1"] = new GameSavings { Files = 5, SavedBytes = 50 };
+    current.SetDecompressComplete("K|1");
+    var noFx = StateMigrations.Apply(current, new[] { "K|1", "Z|9" });
+    Check(!noFx.Applied && !noFx.ResetGameLog && !noFx.ResetSkipList && current.TotalSavings() == (5, 50)
+          && current.IsDecompressComplete("K|1") && !current.IsDecompressPending("Z|9") && current.FullScanActive && !current.RunFullScanNow,
+        "a current-baseline file is left exactly as it is");
     // Second start: nothing happens again.
     s.GameSavings["L|1"] = new GameSavings { Files = 1, SavedBytes = 2 };
     s.RunFullScanNow = false;
-    Check(!s.ApplyBaselineMigration(new[] { "X" }), "runs once");
+    Check(!StateMigrations.Apply(s, new[] { "X" }).Applied, "runs once");
     Check(s.TotalSavings() == (1, 2) && !s.RunFullScanNow && s.PendingGameListActions.Count == 2, "second start changes nothing");
 }
 
@@ -583,12 +592,12 @@ static void LegacyCheckedBecomesPending()
         { "ActiveRun": "Scheduled", "CurrentUnitKey": "c:\\program files (x86)\\steam|205100", "HasPassStartSnapshot": true, "IgnoreGameLogForPass": true }
         """, () => new RunState()));
     Check(s.PendingGameListActions.Count == 0 && s.CompletedDecompressKeys.Count == 0, "legacy file has neither list");
-    s.ApplyBaselineMigration(new[] { "c:\\program files (x86)\\steam|17710" });
+    StateMigrations.Apply(s, new[] { "c:\\program files (x86)\\steam|17710" });
     Check(s.IsDecompressPending("c:\\program files (x86)\\steam|17710"), "baseline migration puts the checked ND on Pending");
     // A .09-style file whose ND carries a Complete flag from the false 'decompressed' result.
     var s9 = new RunState();
     s9.SetDecompressComplete("c:\\program files (x86)\\steam|17710");
-    Check(s9.ApplyBaselineMigration(new[] { "c:\\program files (x86)\\steam|17710" }), "pre-baseline file migrates");
+    Check(StateMigrations.Apply(s9, new[] { "c:\\program files (x86)\\steam|17710" }).Applied, "pre-baseline file migrates");
     Check(s9.IsDecompressPending("c:\\program files (x86)\\steam|17710") && !s9.IsDecompressComplete("c:\\program files (x86)\\steam|17710"),
         "migration turns a false Complete back into Pending");
 }

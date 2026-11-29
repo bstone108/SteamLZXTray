@@ -36,7 +36,7 @@ internal sealed partial class Engine : IDisposable
         _state = RunState.Load(Log.Write);
         _gameLog = GameLog.Load(Log.Write);
         _skip.Load(Log.Write);
-        ApplyBaselineMigration(settings);
+        ApplyMigrations(settings);
         EnqueueCheckedAtLoad(settings);
         _monitor.TreatFullscreenAsGame = settings.TreatFullscreenAsGame;
         _debounceTimer = new System.Threading.Timer(_ => RunGuarded("Steam manifest check", ProcessDebouncedManifests),
@@ -45,16 +45,20 @@ internal sealed partial class Engine : IDisposable
         _worker = new Thread(WorkerMain) { IsBackground = true, Name = "LZXWorker" };
     }
 
-    /// <summary>One-time reset on the first start of build 2026.11.28.11+ (see <see cref="RunState.ApplyBaselineMigration"/>).</summary>
-    private void ApplyBaselineMigration(AppSettings settings)
+    /// <summary>Runs the version-gated migrations (<see cref="StateMigrations"/>) and applies the file resets they ask for.</summary>
+    private void ApplyMigrations(AppSettings settings)
     {
-        int oldCompleted = _state.CompletedDecompressKeys.Count, oldSavings = _state.GameSavings.Count;
+        int oldCompleted = _state.CompletedDecompressKeys.Count;
         int oldLog = _gameLog.Steam.Count + _gameLog.Folders.Count, oldSkip = _skip.Count;
-        if (!_state.ApplyBaselineMigration(settings.ExcludedGames)) return;
-        _gameLog.Steam.Clear();
-        _gameLog.Folders.Clear();
-        _gameLog.Save();
-        _skip.Clear();
+        var effects = StateMigrations.Apply(_state, settings.ExcludedGames);
+        if (!effects.Applied) return;
+        if (effects.ResetGameLog)
+        {
+            _gameLog.Steam.Clear();
+            _gameLog.Folders.Clear();
+            _gameLog.Save();
+        }
+        if (effects.ResetSkipList) _skip.Clear();
         _state.Save();
         Log.Write($"Upgrade to the 2026.11.28.11 baseline: reset the saved/lifetime counters, {oldLog:N0} game-log completion record(s), {oldSkip:N0} skip-list entr(ies), {oldCompleted} Exclusion list Complete flag(s), any in-progress pass and the legacy reset flag. "
                   + $"All {_state.PendingGameListActions.Count} checked Exclusion list game(s) are Pending again (re-verified with the real WOF query). Settings and the checked set are unchanged. A full scan starts now.");

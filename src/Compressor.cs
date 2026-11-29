@@ -113,6 +113,71 @@ internal static class FileOps
         return QueryWof(h, out err);
     }
 
+    // ------------------------------------------------------------------ opening and error mapping
+
+    /// <summary>How a failed open (or a locked file) should be treated by the caller.</summary>
+    private enum IoFailure { InUse, Gone, Denied, Retry }
+
+    private static IoFailure Classify(int win32) => win32 switch
+    {
+        Native.ERROR_SHARING_VIOLATION or Native.ERROR_LOCK_VIOLATION or Native.ERROR_USER_MAPPED_FILE => IoFailure.InUse,
+        Native.ERROR_FILE_NOT_FOUND or Native.ERROR_PATH_NOT_FOUND => IoFailure.Gone,
+        Native.ERROR_ACCESS_DENIED => IoFailure.Denied,
+        _ => IoFailure.Retry,
+    };
+
+    private static CompressResult ToCompressResult(IoFailure f) => f switch
+    {
+        IoFailure.InUse => CompressResult.InUse,
+        IoFailure.Gone => CompressResult.Gone,
+        IoFailure.Denied => CompressResult.Failed,
+        _ => CompressResult.Retryable,
+    };
+
+    private static DecompressResult ToDecompressResult(IoFailure f) => f switch
+    {
+        IoFailure.InUse => DecompressResult.InUse,
+        IoFailure.Gone => DecompressResult.Gone,
+        IoFailure.Denied => DecompressResult.Failed,
+        _ => DecompressResult.Retryable,
+    };
+
+    /// <summary>
+    /// Exclusive open (share none) for read + write; a read-only attribute or restrictive ACL falls back to
+    /// read + write-attributes. Fails with a sharing violation if anything else has the file open.
+    /// </summary>
+    private static SafeFileHandle OpenExclusive(string path, uint flags, out int err)
+    {
+        string lp = Native.Long(path);
+        var h = Native.CreateFileW(lp, Native.GENERIC_READ | Native.GENERIC_WRITE, Native.FILE_SHARE_NONE,
+            IntPtr.Zero, Native.OPEN_EXISTING, flags, IntPtr.Zero);
+        err = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+        if (h.IsInvalid && err == Native.ERROR_ACCESS_DENIED)
+        {
+            h.Dispose();
+            h = Native.CreateFileW(lp, Native.GENERIC_READ | Native.FILE_WRITE_ATTRIBUTES, Native.FILE_SHARE_NONE,
+                IntPtr.Zero, Native.OPEN_EXISTING, flags, IntPtr.Zero);
+            err = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+        }
+        return h;
+    }
+
+    /// <summary>
+    /// FSCTL_DELETE_EXTERNAL_BACKING on an open handle, restoring the original timestamps afterwards.
+    /// Returns the Win32 error (0 on success). The code is not trusted: it can be 342 even when the backing was
+    /// removed, so callers confirm with <see cref="QueryWof(string, out int)"/>.
+    /// </summary>
+    private static int DeleteBacking(SafeFileHandle h)
+    {
+        bool haveTimes = Native.GetFileTime(h, out long ct, out long at, out long wt);
+        bool ok = Native.DeviceIoControl(h, Native.FSCTL_DELETE_EXTERNAL_BACKING, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
+        int err = ok ? 0 : Marshal.GetLastWin32Error();
+        if (haveTimes) Native.SetFileTime(h, ref ct, ref at, ref wt);
+        return err;
+    }
+
+    // ------------------------------------------------------------------ compress / decompress
+
     /// <summary>
     /// Compress one file with WOF LZX (same as compact /c /exe:lzx). Preserves timestamps.
     /// A real WOF query runs first (already compressed -> AlreadyCompressed, no SET). After SET the file must
@@ -121,38 +186,19 @@ internal static class FileOps
     public static CompressResult CompressLzx(string path, long size, out long saved, out string detail)
     {
         saved = 0; detail = "";
-        string lp = Native.Long(path);
         long before = Native.CompressedSize(path);   // real allocation now (already-compressed files are small)
 
-        // Exclusive open (share none): fails with sharing violation if anything else has it open.
-        SafeFileHandle h = Native.CreateFileW(lp, Native.GENERIC_READ | Native.GENERIC_WRITE, Native.FILE_SHARE_NONE,
-            IntPtr.Zero, Native.OPEN_EXISTING, Native.FILE_FLAG_SEQUENTIAL_SCAN, IntPtr.Zero);
-        int err = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
-        if (h.IsInvalid && err == Native.ERROR_ACCESS_DENIED)
-        {
-            h.Dispose();
-            // Read-only attribute / restrictive ACL: try read + write-attributes only.
-            h = Native.CreateFileW(lp, Native.GENERIC_READ | Native.FILE_WRITE_ATTRIBUTES, Native.FILE_SHARE_NONE,
-                IntPtr.Zero, Native.OPEN_EXISTING, Native.FILE_FLAG_SEQUENTIAL_SCAN, IntPtr.Zero);
-            err = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
-        }
-        using (h)
+        using (var h = OpenExclusive(path, Native.FILE_FLAG_SEQUENTIAL_SCAN, out int err))
         {
             if (h.IsInvalid)
             {
                 detail = $"open failed (Win32 {err})";
-                return err switch
-                {
-                    Native.ERROR_SHARING_VIOLATION or Native.ERROR_LOCK_VIOLATION or Native.ERROR_USER_MAPPED_FILE => CompressResult.InUse,
-                    Native.ERROR_FILE_NOT_FOUND or Native.ERROR_PATH_NOT_FOUND => CompressResult.Gone,
-                    Native.ERROR_ACCESS_DENIED => CompressResult.Failed,
-                    _ => CompressResult.Retryable,
-                };
+                return ToCompressResult(Classify(err));
             }
 
             // Real per-file query before SET. FSCTL_SET_EXTERNAL_BACKING happily succeeds on a file that is
             // already WOF-backed, which used to be counted as a new compression with phantom "saved" bytes.
-            var pre = QueryWof(h, out int qerr);
+            var pre = QueryWof(h, out _);
             if (WofInfo.IsBacked(pre))
             {
                 detail = pre == WofState.BackedLzx ? "already WOF LZX" : "already WOF-backed (other algorithm/provider)";
@@ -160,7 +206,6 @@ internal static class FileOps
             }
 
             bool haveTimes = Native.GetFileTime(h, out long ct, out long at, out long wt);
-
             var input = new Native.WOF_FILE_LZX_INPUT
             {
                 WofVersion = Native.WOF_CURRENT_VERSION,
@@ -183,12 +228,11 @@ internal static class FileOps
                 return err switch
                 {
                     Native.ERROR_COMPRESSION_NOT_BENEFICIAL => CompressResult.NotBeneficial,
-                    Native.ERROR_SHARING_VIOLATION or Native.ERROR_LOCK_VIOLATION or Native.ERROR_USER_MAPPED_FILE => CompressResult.InUse,
                     // Out of space, or WOF unavailable (wof.sys not loaded / unsupported volume): retry later,
                     // never poison the skip list for these.
                     Native.ERROR_DISK_FULL or Native.ERROR_HANDLE_DISK_FULL
                         or Native.ERROR_INVALID_FUNCTION or Native.ERROR_NOT_SUPPORTED => CompressResult.Retryable,
-                    _ => CompressResult.Failed,
+                    _ => Classify(err) == IoFailure.InUse ? CompressResult.InUse : CompressResult.Failed,
                 };
             }
         }
@@ -215,15 +259,11 @@ internal static class FileOps
         return CompressResult.Compressed;
     }
 
-    /// <summary>Remove WOF backing (best effort, preserves timestamps). The result code is not trusted; callers re-query.</summary>
+    /// <summary>Undo a SET that saved nothing (best effort, preserves timestamps).</summary>
     private static void RemoveBacking(string path)
     {
-        using var h2 = Native.CreateFileW(Native.Long(path), Native.GENERIC_READ | Native.FILE_WRITE_ATTRIBUTES, Native.FILE_SHARE_NONE,
-            IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
-        if (h2.IsInvalid) return;
-        bool have = Native.GetFileTime(h2, out long c2, out long a2, out long w2);
-        Native.DeviceIoControl(h2, Native.FSCTL_DELETE_EXTERNAL_BACKING, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
-        if (have) Native.SetFileTime(h2, ref c2, ref a2, ref w2);
+        using var h = OpenExclusive(path, 0, out _);
+        if (!h.IsInvalid) DeleteBacking(h);
     }
 
     /// <summary>
@@ -239,54 +279,23 @@ internal static class FileOps
         if (pre == WofState.Unknown)
         {
             detail = $"WOF query failed (Win32 {qerr})";
-            return qerr switch
-            {
-                Native.ERROR_SHARING_VIOLATION or Native.ERROR_LOCK_VIOLATION or Native.ERROR_USER_MAPPED_FILE => DecompressResult.InUse,
-                Native.ERROR_FILE_NOT_FOUND or Native.ERROR_PATH_NOT_FOUND => DecompressResult.Gone,
-                Native.ERROR_ACCESS_DENIED => DecompressResult.Failed,
-                _ => DecompressResult.Retryable,
-            };
+            return ToDecompressResult(Classify(qerr));
         }
 
-        string lp = Native.Long(path);
-        SafeFileHandle h = Native.CreateFileW(lp, Native.GENERIC_READ | Native.GENERIC_WRITE, Native.FILE_SHARE_NONE,
-            IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
-        int err = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
-        if (h.IsInvalid && err == Native.ERROR_ACCESS_DENIED)
-        {
-            h.Dispose();
-            h = Native.CreateFileW(lp, Native.GENERIC_READ | Native.FILE_WRITE_ATTRIBUTES, Native.FILE_SHARE_NONE,
-                IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
-            err = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
-        }
-        int delErr = 0;
-        using (h)
+        int delErr;
+        using (var h = OpenExclusive(path, 0, out int err))
         {
             if (h.IsInvalid)
             {
                 detail = $"open failed (Win32 {err})";
-                return err switch
-                {
-                    Native.ERROR_SHARING_VIOLATION or Native.ERROR_LOCK_VIOLATION or Native.ERROR_USER_MAPPED_FILE => DecompressResult.InUse,
-                    Native.ERROR_FILE_NOT_FOUND or Native.ERROR_PATH_NOT_FOUND => DecompressResult.Gone,
-                    Native.ERROR_ACCESS_DENIED => DecompressResult.Failed,
-                    _ => DecompressResult.Retryable,
-                };
+                return ToDecompressResult(Classify(err));
             }
-
-            bool haveTimes = Native.GetFileTime(h, out long ct, out long at, out long wt);
-            bool ok = Native.DeviceIoControl(h, Native.FSCTL_DELETE_EXTERNAL_BACKING, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
-            delErr = ok ? 0 : Marshal.GetLastWin32Error();
-            if (haveTimes) Native.SetFileTime(h, ref ct, ref at, ref wt);
+            delErr = DeleteBacking(h);
         }
 
         var post = QueryWof(path, out int perr);
         if (post == WofState.NotBacked) return DecompressResult.Removed;
         detail = $"still reports WOF after FSCTL_DELETE_EXTERNAL_BACKING (delete Win32 {delErr}, query {post}/{perr})";
-        return delErr switch
-        {
-            Native.ERROR_SHARING_VIOLATION or Native.ERROR_LOCK_VIOLATION or Native.ERROR_USER_MAPPED_FILE => DecompressResult.InUse,
-            _ => DecompressResult.Retryable,
-        };
+        return Classify(delErr) == IoFailure.InUse ? DecompressResult.InUse : DecompressResult.Retryable;
     }
 }

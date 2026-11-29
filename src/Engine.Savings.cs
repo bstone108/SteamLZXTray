@@ -25,6 +25,15 @@ internal sealed partial class Engine
         return ok;
     }
 
+    /// <summary>Measure a game and record its figure. False if the measurement was interrupted (nothing recorded).</summary>
+    private bool MeasureAndRecord(WorkUnit u)
+    {
+        if (!MeasureUnit(u, out var measured)) return false;
+        SetGameSavings(u.Key, measured);
+        Log.Write($"{u.DisplayName}: {measured.Files:N0} file(s) compressed, {Fmt.Bytes(measured.SavedBytes)} saved (measured).");
+        return true;
+    }
+
     /// <summary>Set (or with null, zero out) a game's figure and save.</summary>
     private void SetGameSavings(string key, GameSavings? value)
     {

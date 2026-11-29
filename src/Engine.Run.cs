@@ -293,15 +293,13 @@ internal sealed partial class Engine
                 if (!_state.IsDecompressPending(u.Key)) SetGameSavings(u.Key, null);
                 continue;
             }
-            // Re-measure the whole game from the real sizes (logical minus size on disk, real WOF query), so a Steam
-            // update that replaced compressed files, or any earlier miscount, is corrected for this game.
-            if (!MeasureUnit(u, out var measured))
+            // Re-measure the whole game from the real sizes, so a Steam update that replaced compressed files,
+            // or any earlier miscount, is corrected for this game.
+            if (!MeasureAndRecord(u))
             {
                 lock (_lock) _state.Save();
                 return;
             }
-            SetGameSavings(u.Key, measured);
-            Log.Write($"{u.DisplayName}: {measured.Files:N0} file(s) compressed, {Fmt.Bytes(measured.SavedBytes)} saved (measured).");
             if (result == UnitResult.Completed) MarkUnitComplete(u);
             else Log.Write($"{u.DisplayName}: some files were in use; will retry next pass.");
         }
@@ -312,6 +310,17 @@ internal sealed partial class Engine
 
         ScanAfterPass();
 
+        FinishPass(kind);
+        // Refresh completion counts for the UI; this also turns live watching back on.
+        RefreshLibraries();
+        // Re-check ACFs once watchers are live, so a game that changed between the end-of-pass scan and
+        // the watchers coming back on is not missed. Logs only when something is queued.
+        RunGuarded("Post-pass ACF scan", () => ScanSteamManifests("Post-pass", quietIfUnchanged: true));
+    }
+
+    /// <summary>Close out a completed pass: record a finished full scan, log the totals, return to idle.</summary>
+    private void FinishPass(RunKind kind)
+    {
         lock (_lock)
         {
             if (_state.FullScanActive)
@@ -332,17 +341,12 @@ internal sealed partial class Engine
             _state.Save();
             _curLib = _curGame = _curFile = _curVolume = "";
         }
-        // Refresh completion counts for the UI; this also turns live watching back on.
-        RefreshLibraries();
-        // Re-check ACFs once watchers are live, so a game that changed between the end-of-pass scan and
-        // the watchers coming back on is not missed. Logs only when something is queued.
-        RunGuarded("Post-pass ACF scan", () => ScanSteamManifests("Post-pass", quietIfUnchanged: true));
     }
 
     /// <summary>
     /// A resumed pass from an older build (or any state without a start snapshot) is fully reset once:
     /// skip list and this-pass counters/progress are cleared, a fresh snapshot is taken, and every
-    /// game is walked again. The game log and all-time totals are kept; the game log is not used
+    /// game is walked again. The game log and per-game saved figures are kept; the game log is not used
     /// to skip games on this pass. Already-compressed files are still skipped quickly at the file level.
     /// The saved snapshot prevents this reset from running again after a later restart.
     /// </summary>

@@ -143,14 +143,6 @@ internal sealed partial class Engine
         lock (_lock) return _state.HasGameListAction(key, action);
     }
 
-    private void ClearGameListAction(string key)
-    {
-        lock (_lock)
-        {
-            if (_state.RemoveGameListAction(key)) _state.Save();
-        }
-    }
-
     private void SetCurrentUnitStatus(WorkUnit u)
     {
         lock (_lock)

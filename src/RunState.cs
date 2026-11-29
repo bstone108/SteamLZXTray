@@ -25,7 +25,7 @@ internal sealed class RunState
     public List<PendingGameListItem> PendingGameListActions { get; set; } = new();
     /// <summary>Keys whose Exclusion list decompress job finished successfully (Complete; shown green).</summary>
     public List<string> CompletedDecompressKeys { get; set; } = new();
-    /// <summary>Set when a decompress job walked a previously compressed game and unpacked 0 files (title-bar warning).</summary>
+    /// <summary>Set when a decompress job found files that report WOF but could not unpack any of them (title-bar warning).</summary>
     public bool DecompressStuck { get; set; }
     public DateTime? LastScheduledRunUtc { get; set; }
     public DateTime? LastRunCompletedUtc { get; set; }
@@ -38,7 +38,7 @@ internal sealed class RunState
     public Dictionary<string, GameSavings> GameSavings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>
     /// Data baseline of the build that last wrote this file. 0 = written by a build older than 2026.11.28.11, whose
-    /// detection (hidden WOF tag) made counters, game log, skip list and flags unreliable; see <see cref="ApplyBaselineMigration"/>.
+    /// detection (hidden WOF tag) made counters, game log, skip list and flags unreliable; see <see cref="StateMigrations"/>.
     /// </summary>
     public int DataBaseline { get; set; }
     /// <summary>Start a full scan immediately (set by the baseline migration; cleared when that pass starts).</summary>
@@ -85,44 +85,6 @@ internal sealed class RunState
             s.CompletedDecompressKeys.RemoveAll(k => pending.Contains(k));
         }
         return s;
-    }
-
-    public const int CurrentDataBaseline = 1;
-
-    /// <summary>
-    /// First start on build 2026.11.28.11 or newer, from an older file: reset everything the older detection
-    /// (listing tag only, re-SET counted as compressed, DELETE result trusted) may have gotten wrong, then ask for an
-    /// immediate full scan. Resets the inflated saved and lifetime counters, the Exclusion list Complete flags and
-    /// Stuck warning (every checked game goes back to Pending so it is re-verified with the real WOF query), the
-    /// in-progress pass, queued update triggers and the legacy reset flag. It keeps user settings, the checked set,
-    /// and LastKnownSteamState. The caller also clears the game log and the skip list when this returns true.
-    /// </summary>
-    internal bool ApplyBaselineMigration(IEnumerable<string> checkedKeys)
-    {
-        if (DataBaseline >= CurrentDataBaseline) return false;
-        GameSavings.Clear();
-        CompletedDecompressKeys.Clear();
-        PendingGameListActions.Clear();
-        foreach (var k in AppSettings.NormalizeKeys(checkedKeys.ToList()))
-            SetPendingDecompress(k);
-        DecompressStuck = false;
-        IgnoreGameLogForPass = false;
-        ActiveRun = RunKind.None;
-        RunStartedUtc = null;
-        CurrentUnitKey = null;
-        LastCompletedRelPath = null;
-        CurrentUnitIncomplete = false;
-        TriggeredUnitKeys.Clear();
-        PendingTriggerKeys.Clear();
-        PassStartSnapshot.Clear();
-        HasPassStartSnapshot = false;
-        RunBytesSaved = 0;
-        RunFilesProcessed = 0;
-        RunFilesCompressed = 0;
-        FullScanActive = false;
-        RunFullScanNow = true;
-        DataBaseline = CurrentDataBaseline;
-        return true;
     }
 
     /// <summary>
