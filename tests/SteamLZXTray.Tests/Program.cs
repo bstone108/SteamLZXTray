@@ -43,6 +43,14 @@ var tests = new (string Name, Action Body)[]
     ("Update handoff: installer fails to start or ends early -> work resumes", HandoffLaunchFailureResumes),
     ("Update handoff: auto-install turned off while the window is open -> abandoned, never paused", HandoffAbandonedWhenAutoOff),
     ("Update handoff: app exit while waiting for the file cancels without resuming", HandoffCancelledOnExit),
+    ("Update handoff: a higher version replaces the pending one until the launch is committed", HandoffReplaceKeepsHigher),
+    ("Manual launch policy: newer stages, same shows, older never goes backwards (pending counts)", LaunchPolicyRules),
+    ("Instance link protocol: HELLO/SHOW/STAGED requests and replies", InstanceLinkProtocol),
+    ("Instance link over a real named pipe: version exchange and staged offer", InstanceLinkPipe),
+    ("Instance link: no running copy (or a pre-link build) -> null, so the launched copy falls back", InstanceLinkAbsent),
+    ("Data guard: unstamped or older data is writable and gets stamped; never lowered", DataGuardOlderData),
+    ("Data guard: data from a newer version is never written, reported once", DataGuardNewerData),
+    ("Data guard: update handoff (old exits, new stamps) never trips the old or the new copy", DataGuardHandoffNoFalseTrip),
 };
 
 int failed = 0;
@@ -785,6 +793,169 @@ static void HandoffCancelledOnExit()
     try { run.GetAwaiter().GetResult(); throw new Exception("expected cancellation"); }
     catch (OperationCanceledException) { }
     Check(Joined(ev) == "hold,wait-held", "no launch and no resume on exit: " + Joined(ev));
+}
+
+static void HandoffReplaceKeepsHigher()
+{
+    var launched = new List<string>();
+    var events = new List<string>();
+    var host = new FakeUpdateHost(events);
+    var lower = new StagedUpdate("v2099.01.01.01", Path.GetTempPath());
+    var higher = new StagedUpdate("v2099.01.01.02", Path.GetTempPath());
+    var h = new UpdateHandoff(lower, host, _ => true, u => { lock (launched) launched.Add(u.Tag); return new TaskCompletionSource().Task; }, _ => { }, TimeSpan.FromMilliseconds(10));
+    using var cts = new CancellationTokenSource();
+    _ = h.RunAsync(cts.Token);
+    Eventually(() => Joined(events) == "hold,wait-held", "paused: " + Joined(events));
+    Check(h.TryReplace(higher, skipWindowWait: true), "replace while waiting for the current file");
+    host.Held.SetResult();
+    Eventually(() => { lock (launched) return launched.Count == 1; }, "launched");
+    Check(launched[0] == "v2099.01.01.02", "the higher version is launched, got " + launched[0]);
+    Check(h.Committed && !h.TryReplace(new StagedUpdate("v2099.01.01.03", Path.GetTempPath()), true), "no replace once committed");
+    cts.Cancel();
+}
+
+static void LaunchPolicyRules()
+{
+    var v17 = new Version(2026, 11, 28, 17);
+    var v01 = new Version(2026, 11, 29, 1);
+    var v02 = new Version(2026, 11, 29, 2);
+    Check(LaunchPolicy.Decide(v01, v17, null) == LaunchDecision.Upgrade, "newer than running -> stage");
+    Check(LaunchPolicy.Decide(v01, v01, null) == LaunchDecision.Same, "same -> show window");
+    Check(LaunchPolicy.Decide(v17, v01, null) == LaunchDecision.Older, "older -> refused");
+    Check(LaunchPolicy.Decide(v01, v17, v02) == LaunchDecision.Older, "a higher pending update wins over a launched copy");
+    Check(LaunchPolicy.Decide(v02, v17, v01) == LaunchDecision.Upgrade, "higher than the pending update -> stage (replaces it)");
+    Check(LaunchPolicy.Decide(v02, v17, v02) == LaunchDecision.Same, "same as the pending update -> nothing to do");
+    Check(LaunchPolicy.DecideAgainstInstalled(v01, null) == LaunchDecision.Upgrade, "nothing installed -> install");
+    Check(LaunchPolicy.DecideAgainstInstalled(v01, v17) == LaunchDecision.Upgrade, "older build running without the link -> install (it exits after its file)");
+    Check(LaunchPolicy.DecideAgainstInstalled(v17, v01) == LaunchDecision.Older, "never install over a newer exe");
+    Check(Versions.Format(v01) == "2026.11.29.01" && Versions.Parse("v2026.11.29.01") == v01, "padded format round trip");
+}
+
+static void InstanceLinkProtocol()
+{
+    var host = new FakeLinkHost { Running = new Version(2026, 11, 29, 1), Pending = new Version(2026, 11, 29, 2) };
+    var hello = InstanceLink.ParseHello(InstanceLink.Handle("HELLO 2026.11.29.03", host));
+    Check(hello != null && hello.Running == host.Running && hello.Pending == host.Pending && hello.Pid > 0, "HELLO reply round trip");
+    host.Pending = null;
+    Check(InstanceLink.ParseHello(InstanceLink.Handle("HELLO 2026.11.29.03", host))?.Pending == null, "no pending -> '-'");
+    Check(InstanceLink.Handle("SHOW launched copy 2026.11.29.01", host) == "OK" && host.Shown == 1, "SHOW");
+    host.Offer = OfferResult.Started;
+    var reply = InstanceLink.Handle(@"STAGED 2026.11.29.03 C:\Users\b s\AppData\Local\SteamLZXTray\updates\2026.11.29.03", host);
+    Check(InstanceLink.ParseOffer(reply) == OfferResult.Started, "STAGED reply " + reply);
+    Check(host.OfferedVersion == new Version(2026, 11, 29, 3) && host.OfferedDir.EndsWith(@"updates\2026.11.29.03") && host.OfferedDir.Contains("b s"), "STAGED carries version and a dir with spaces");
+    Check(InstanceLink.ParseOffer(InstanceLink.Handle("STAGED nonsense", host)) == OfferResult.Invalid, "bad STAGED is Invalid");
+    Check(InstanceLink.ParseOffer("garbage") == OfferResult.Invalid && InstanceLink.ParseHello("garbage") == null, "garbage replies");
+    Check(InstanceLink.Handle("FROB", host).StartsWith("ERROR"), "unknown request");
+}
+
+static void InstanceLinkPipe()
+{
+    string name = "lzxtest-" + Guid.NewGuid().ToString("N")[..12];
+    var host = new FakeLinkHost { Running = new Version(2026, 11, 29, 1), Offer = OfferResult.AlreadyNewer };
+    using var server = new InstanceLinkServer(name, host);
+    InstanceLink.Hello? hello = null;
+    for (int i = 0; i < 50 && hello == null; i++) { hello = InstanceLink.SayHello(name, new Version(2026, 11, 29, 2), TimeSpan.FromMilliseconds(200)); }
+    Check(hello?.Running == host.Running, "HELLO over the pipe");
+    var offer = InstanceLink.ParseOffer(InstanceLink.Request(name, "STAGED 2026.11.29.02 /tmp/x", TimeSpan.FromSeconds(2)));
+    Check(offer == OfferResult.AlreadyNewer && host.OfferedVersion == new Version(2026, 11, 29, 2), "STAGED over the pipe: " + offer);
+}
+
+static void InstanceLinkAbsent()
+{
+    var reply = InstanceLink.SayHello("lzxtest-none-" + Guid.NewGuid().ToString("N")[..12], new Version(2026, 11, 29, 1), TimeSpan.FromMilliseconds(300));
+    Check(reply == null, "no server -> null");
+}
+
+static string GuardDir()
+{
+    string dir = Path.Combine(Path.GetTempPath(), "lzxguard-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    return dir;
+}
+
+static void DataGuardOlderData()
+{
+    string dir = GuardDir();
+    try
+    {
+        var running = new Version(2026, 11, 29, 1);
+        DataGuard.Configure(dir, running);
+        Check(DataGuard.NewerVersion == null && DataGuard.AllowWrite(Path.Combine(dir, "settings.json")), "no stamp (older builds) is compatible");
+        DataGuard.StampCurrent();
+        Check(DataGuard.ReadStamp(dir) == running, "stamped with the running version");
+        File.WriteAllText(Path.Combine(dir, DataGuard.StampFileName), "2026.11.28.17");
+        DataGuard.Configure(dir, running);
+        Check(DataGuard.NewerVersion == null, "older stamp is fine");
+        DataGuard.StampCurrent();
+        Check(DataGuard.ReadStamp(dir) == running, "older stamp is raised");
+        DataGuard.Configure(dir, new Version(2026, 11, 28, 17));
+        DataGuard.StampCurrent();
+        Check(DataGuard.ReadStamp(dir) == running, "a stamp is never lowered");
+        DataGuard.Configure(dir, null);
+        File.WriteAllText(Path.Combine(dir, DataGuard.StampFileName), "2099.01.01.01");
+        Check(DataGuard.AllowWrite("x"), "dev build (no version): guard off");
+    }
+    finally { DataGuard.Configure(Path.GetTempPath(), null); Directory.Delete(dir, true); }
+}
+
+static void DataGuardNewerData()
+{
+    string dir = GuardDir();
+    int raised = 0;
+    Action<Version> onNewer = _ => raised++;
+    DataGuard.NewerDataFound += onNewer;
+    try
+    {
+        string settings = Path.Combine(dir, "settings.json");
+        File.WriteAllText(settings, "{\"keep\": true}");
+        File.WriteAllText(Path.Combine(dir, DataGuard.StampFileName), "2026.11.29.05");
+        DataGuard.Configure(dir, new Version(2026, 11, 29, 1));
+        Check(DataGuard.NewerVersion == new Version(2026, 11, 29, 5), "newer stamp detected");
+        AtomicJson.Save(settings, new { keep = false });
+        Check(File.ReadAllText(settings) == "{\"keep\": true}" && !File.Exists(settings + ".bak"), "settings.json untouched");
+        Check(!DataGuard.AllowWrite(Path.Combine(dir, "skiplist")), "skip list refused too");
+        DataGuard.StampCurrent();
+        Check(DataGuard.ReadStamp(dir) == new Version(2026, 11, 29, 5), "the newer stamp is kept");
+        Check(raised == 1, $"reported once, got {raised}");
+    }
+    finally { DataGuard.NewerDataFound -= onNewer; DataGuard.Configure(Path.GetTempPath(), null); Directory.Delete(dir, true); }
+}
+
+static void DataGuardHandoffNoFalseTrip()
+{
+    string dir = GuardDir();
+    try
+    {
+        string state = Path.Combine(dir, "state.json");
+        var oldV = new Version(2026, 11, 29, 1);
+        var newV = new Version(2026, 11, 29, 2);
+        // Old copy runs, parks, saves on exit (its stamp only).
+        DataGuard.Configure(dir, oldV);
+        DataGuard.StampCurrent();
+        AtomicJson.Save(state, new { n = 1 });
+        Check(File.Exists(state), "old copy writes before it exits");
+        // The installer (new exe, not running mode) never stamps; the old copy is still allowed until it exits.
+        Check(DataGuard.ReadStamp(dir) == oldV, "installer does not stamp");
+        // New copy starts after the old one exited and stamps.
+        DataGuard.Configure(dir, newV);
+        Check(DataGuard.NewerVersion == null, "new copy sees older data");
+        DataGuard.StampCurrent();
+        AtomicJson.Save(state, new { n = 2 });
+        Check(File.ReadAllText(state).Contains("2"), "new copy writes");
+    }
+    finally { DataGuard.Configure(Path.GetTempPath(), null); Directory.Delete(dir, true); }
+}
+
+sealed class FakeLinkHost : IInstanceLinkHost
+{
+    public Version Running { get; set; } = new(0, 0, 0, 0);
+    public Version? Pending { get; set; }
+    public int Shown;
+    public OfferResult Offer = OfferResult.Invalid;
+    public Version? OfferedVersion;
+    public string OfferedDir = "";
+    public void ShowWindow(string reason) => Shown++;
+    public OfferResult OfferStaged(Version version, string dir) { OfferedVersion = version; OfferedDir = dir; return Offer; }
 }
 
 sealed class FakeUpdateHost : IUpdateHost

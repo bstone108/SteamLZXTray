@@ -3,8 +3,6 @@ namespace SteamLZXTray;
 internal static class Program
 {
     private const string MutexName = @"Local\SteamLZXTray.SingleInstance.v1";
-    private const string ShowEventName = @"Local\SteamLZXTray.ShowWindow.v1";
-    private const string UpdateEventName = @"Local\SteamLZXTray.UpdateNow.v1";
 
     [STAThread]
     private static int Main(string[] args)
@@ -14,12 +12,14 @@ internal static class Program
         Application.ThreadException += (_, e) => Log.Write("UI exception: " + e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write("Fatal: " + e.ExceptionObject);
         ApplicationConfiguration.Initialize();
+        // Every mode, installer copies included: never write data files that belong to a newer version.
+        DataGuard.Configure(AppPaths.Dir, Versions.Parse(AppInfo.Version));
 
-        // Anything not launched from the canonical install path is an installer/updater only
-        // (there, --update means a silent install of this exe).
+        // Anything not launched from the canonical install path is an installer/updater only: with --update it is the
+        // handoff of an update (silent install of this exe); launched by hand it negotiates with the running copy.
         bool updateFlag = args.Any(a => a.Equals("--update", StringComparison.OrdinalIgnoreCase));
         if (!Installer.IsRunningFromInstallPath)
-            return Installer.RunInstall(silent: updateFlag);
+            return updateFlag ? Installer.RunInstall(silent: true) : Installer.RunManualLaunch();
         // From the install path, --update means: check GitHub now (no startup timer), download and verify the latest release,
         // then hand off without waiting for the window to close: pause after the current file, then start the installer.
         bool updateNow = updateFlag;
@@ -36,16 +36,20 @@ internal static class Program
         if (!owned)
         {
             // Another instance is running: ask it to update now (--update) or to show its window.
-            try { using var ev = EventWaitHandle.OpenExisting(updateNow ? UpdateEventName : ShowEventName); ev.Set(); } catch { }
+            try { using var ev = EventWaitHandle.OpenExisting(updateNow ? InstanceLink.UpdateEventName : InstanceLink.ShowEventName); ev.Set(); } catch { }
             return 0;
         }
 
         try
         {
-            using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
-            using var updateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, UpdateEventName);
+            using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceLink.ShowEventName);
+            using var updateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceLink.UpdateEventName);
             using var exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Installer.ExitEventName);
             Log.Write($"=== Steam LZX Tray {AppInfo.Version} starting from {Installer.CurrentExe} (args: {string.Join(' ', args)}) ===");
+
+            // Record this version as the newest to use the data folder, unless a newer one already has (then the tray
+            // context pauses and asks for that version).
+            if (DataGuard.NewerVersion == null) DataGuard.StampCurrent();
 
             bool freshInstall = AppSettings.IsFreshInstall();
             var settings = AppSettings.Load(Log.Write);

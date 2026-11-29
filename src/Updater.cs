@@ -23,7 +23,7 @@ internal sealed class Updater : IDisposable
     /// <summary>Launches of one staged update before it is discarded (the next check downloads it again).</summary>
     private const int MaxLaunchAttempts = 3;
     /// <summary>In a staged update folder: the handoff was committed; holds the launch attempt count.</summary>
-    private const string HandoffMarker = "handoff.pending";
+    public const string HandoffMarker = "handoff.pending";
 
     private readonly IUpdateHost _host;
     private readonly System.Threading.Timer _timer;
@@ -131,24 +131,30 @@ internal sealed class Updater : IDisposable
 
     public string LastResult { get { lock (_lock) return _lastResult; } }
     private void SetResult(string s) { lock (_lock) _lastResult = $"{DateTime.Now:g}: {s}"; Log.Write("Update check: " + s); }
+    /// <summary>Handoff progress and other update notes: shown in the Update row and logged as "Update: ...".</summary>
+    public void ShowNote(string s) { lock (_lock) _lastResult = $"{DateTime.Now:g}: {s}"; Log.Write("Update: " + s); }
     /// <summary>Transient progress shown live in Status (not logged).</summary>
     private void SetProgress(string s) { lock (_lock) _lastResult = s; }
 
     /// <summary>Running version as 4 numeric parts (test/dev builds that don't parse count as 0.0.0.0).</summary>
-    public static Version RunningVersion => ParseVersion(AppInfo.Version) ?? new Version(0, 0, 0, 0);
+    public static Version RunningVersion => Versions.Parse(AppInfo.Version) ?? new Version(0, 0, 0, 0);
 
-    public static Version? ParseVersion(string? s)
+    /// <summary>
+    /// Set when the data folder is from a newer version (<see cref="DataGuard"/>): only a release at least this new is
+    /// installed, without waiting for the window to close (the app is paused anyway).
+    /// </summary>
+    public Version? RequiredVersion { get; set; }
+
+    /// <summary>The version a handoff is pending for (active, or committed and waiting to retry), or null.</summary>
+    public Version? PendingVersion
     {
-        if (string.IsNullOrWhiteSpace(s)) return null;
-        s = s.Trim();
-        if (s.StartsWith('v') || s.StartsWith('V')) s = s[1..];
-        int dash = s.IndexOfAny(new[] { '-', '+' });
-        if (dash >= 0) return null; // prerelease-style strings are never treated as releases
-        var parts = s.Split('.');
-        if (parts.Length != 4) return null;
-        var n = new int[4];
-        for (int i = 0; i < 4; i++) if (!int.TryParse(parts[i], out n[i]) || n[i] < 0) return null;
-        return new Version(n[0], n[1], n[2], n[3]);
+        get
+        {
+            Version? active;
+            lock (_lock) active = _handoff != null ? VersionOf(_handoff.Update) : null;
+            var marked = HighestMarked()?.Version;
+            return active == null ? marked : marked == null ? active : (active > marked ? active : marked);
+        }
     }
 
     /// <summary>
@@ -158,11 +164,13 @@ internal sealed class Updater : IDisposable
     {
         lock (_lock)
         {
-            if (_handoff != null)
+            if (_handoff is { Committed: true } committed) return committed.Update.Tag; // already launching; a check can't change it
+            if (_handoff != null && forceInstall)
             {
-                // Already handing off: --update / Install now only skips the wait for the window to close.
-                if (forceInstall) { _handoff.SkipWindowWait(); Log.Write($"Update {_handoff.Update.Tag}: install now requested; not waiting for the window to close."); }
-                return _handoff.Update.Tag;
+                // --update / Install now while a handoff waits for the window: stop waiting for it. (The check below can
+                // still replace the pending version with a higher release.)
+                _handoff.SkipWindowWait();
+                Log.Write($"Update {_handoff.Update.Tag}: install now requested; not waiting for the window to close.");
             }
         }
         if (!await _busy.WaitAsync(0)) return null;
@@ -180,10 +188,12 @@ internal sealed class Updater : IDisposable
             { SetResult("latest release is a draft/prerelease; ignored"); return null; }
 
             string tag = root.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "";
-            var remote = ParseVersion(tag);
+            var remote = Versions.Parse(tag);
             var local = RunningVersion;
             if (remote == null) { SetResult($"latest tag '{tag}' is not a 4-part version; ignored"); return null; }
             if (remote <= local) { SetResult($"up to date ({AppInfo.Version}; latest {tag})"); CleanupUpdates(); return null; }
+            if (RequiredVersion is Version need && remote < need)
+            { SetResult($"latest release {tag} is older than {Versions.Format(need)}, which the data needs; not installing"); return null; }
 
             string? exeUrl = null, sumsUrl = null;
             if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
@@ -204,7 +214,7 @@ internal sealed class Updater : IDisposable
             }
 
             var staged = await DownloadAndVerify(http, tag, exeUrl, sumsUrl);
-            if (staged != null) StartHandoff(staged, skipWindowWait: forceInstall);
+            if (staged != null) OfferHandoff(staged, skipWindowWait: forceInstall || RequiredVersion != null);
             return tag;
         }
         catch (Exception ex) when (IsNoNetwork(ex))
@@ -251,19 +261,13 @@ internal sealed class Updater : IDisposable
     {
         try
         {
-            if (!Directory.Exists(UpdatesDir)) return null;
-            var newest = Directory.GetDirectories(UpdatesDir)
-                .Select(d => (Dir: d, Version: ParseVersion(Path.GetFileName(d))))
-                .Where(x => x.Version != null && x.Version > RunningVersion && File.Exists(Path.Combine(x.Dir, HandoffMarker)))
-                .OrderByDescending(x => x.Version)
-                .FirstOrDefault();
-            if (newest.Dir == null) return null;
+            if (HighestMarked() is not { } newest) return null;
 
             var staged = new StagedUpdate("v" + Path.GetFileName(newest.Dir), newest.Dir);
             int attempts = ReadAttempts(staged);
             if (attempts >= MaxLaunchAttempts)
             {
-                Log.Write($"Update {staged.Tag}: handoff already failed {attempts} time(s); discarding the staged copy (the next check downloads it again).");
+                Log.Write($"Update {staged.Tag}: the handoff was attempted {attempts} time(s) without completing; discarding the staged copy (the next check downloads it again).");
                 Discard(staged);
                 return null;
             }
@@ -284,39 +288,118 @@ internal sealed class Updater : IDisposable
     }
 
     /// <summary>Resume an unfinished handoff found at startup (no wait for the window; it is closed at startup anyway).</summary>
-    public void ResumeHandoff(StagedUpdate staged) => StartHandoff(staged, skipWindowWait: true);
+    public void ResumeHandoff(StagedUpdate staged) => OfferHandoff(staged, skipWindowWait: true);
 
-    private void StartHandoff(StagedUpdate staged, bool skipWindowWait)
+    /// <summary>
+    /// A copy of a newer version, launched by hand, staged itself and asks to be installed (<see cref="InstanceLink"/>).
+    /// It goes through the same handoff as a downloaded update, without waiting for the window to close (a deliberate launch,
+    /// like --update): pause, wait for the current file, re-verify, hand off.
+    /// </summary>
+    public OfferResult OfferManualStaged(Version version, string dir)
     {
+        var staged = new StagedUpdate("v" + Versions.Format(version), Path.Combine(UpdatesDir, Versions.Format(version)));
+        if (!Installer.SamePath(dir, staged.Dir)) { Log.Write($"Manual launch: refused staged copy outside the updates folder: {dir}"); return OfferResult.Invalid; }
+        if (version <= RunningVersion) return OfferResult.AlreadyNewer;
+        if (!TryVerifyStaged(staged.Exe, staged.Sums, out var actual, out var expected))
+        {
+            Log.Write($"Manual launch: staged {staged.Tag} failed verification (expected {expected ?? "none"}, got {actual}); refused.");
+            return OfferResult.Invalid;
+        }
+        if (Installer.ExeVersion(staged.Exe) != version)
+        {
+            Log.Write($"Manual launch: staged exe is not version {staged.Tag}; refused.");
+            return OfferResult.Invalid;
+        }
+        var result = OfferHandoff(staged, skipWindowWait: true);
+        Log.Write($"Manual launch: {staged.Tag} offered by a launched copy: {result}.");
+        return result;
+    }
+
+    /// <summary>
+    /// Start a handoff for a staged update, or switch a pending one to it when it is higher. Only the highest version is
+    /// ever kept: a lower or equal offer changes nothing (except that skipWindowWait still applies), and an offer that
+    /// arrives once a launch is committed gets <see cref="OfferResult.Busy"/>.
+    /// </summary>
+    private OfferResult OfferHandoff(StagedUpdate staged, bool skipWindowWait)
+    {
+        var version = VersionOf(staged);
         UpdateHandoff handoff;
+        StagedUpdate? superseded = null;
         lock (_lock)
         {
             if (_handoff != null)
             {
-                if (skipWindowWait) _handoff.SkipWindowWait();
-                return;
+                var current = _handoff.Update;
+                if (VersionOf(current) >= version)
+                {
+                    if (skipWindowWait) _handoff.SkipWindowWait();
+                    return OfferResult.AlreadyNewer;
+                }
+                if (!_handoff.TryReplace(staged, skipWindowWait)) return OfferResult.Busy;
+                superseded = current;
+                handoff = _handoff;
             }
-            handoff = _handoff = new UpdateHandoff(staged, _host, Verify, Launch, SetResult);
-            if (skipWindowWait) handoff.SkipWindowWait();
+            else
+            {
+                if (HighestMarked() is { } marked && marked.Version > version) return OfferResult.AlreadyNewer; // waiting to retry
+                handoff = _handoff = new UpdateHandoff(staged, _host, Verify, Launch, ShowNote);
+                if (skipWindowWait) handoff.SkipWindowWait();
+            }
         }
         // Committed: if this process ends before the handoff completes, the next start resumes it before working.
         if (!File.Exists(Path.Combine(staged.Dir, HandoffMarker))) WriteAttempts(staged, 0);
+        ClearOtherMarkers(staged);
+        if (superseded != null)
+        {
+            Log.Write($"Update: the pending handoff now installs the higher {staged.Tag} instead of {superseded.Tag}.");
+            return OfferResult.Replaced;
+        }
         _ = Task.Run(() => RunHandoff(handoff));
+        return OfferResult.Started;
+    }
+
+    private static Version VersionOf(StagedUpdate s) => Versions.Parse(s.Tag) ?? new Version(0, 0, 0, 0);
+
+    /// <summary>The highest staged update with a committed handoff (newer than this version), or null.</summary>
+    private static (string Dir, Version Version)? HighestMarked()
+    {
+        try
+        {
+            if (!Directory.Exists(UpdatesDir)) return null;
+            var best = Directory.GetDirectories(UpdatesDir)
+                .Select(d => (Dir: d, Version: Versions.Parse(Path.GetFileName(d))))
+                .Where(x => x.Version != null && x.Version > RunningVersion && File.Exists(Path.Combine(x.Dir, HandoffMarker)))
+                .OrderByDescending(x => x.Version)
+                .FirstOrDefault();
+            return best.Dir == null ? null : (best.Dir, best.Version!);
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Only one committed handoff: drop the marker of any other staged version.</summary>
+    private static void ClearOtherMarkers(StagedUpdate keep)
+    {
+        try
+        {
+            foreach (var d in Directory.GetDirectories(UpdatesDir))
+                if (!Installer.SamePath(d, keep.Dir)) TryDelete(Path.Combine(d, HandoffMarker));
+        }
+        catch { }
     }
 
     private async Task RunHandoff(UpdateHandoff handoff)
     {
-        var staged = handoff.Update;
         HandoffOutcome outcome;
         try { outcome = await handoff.RunAsync(_cts.Token); }
         catch (OperationCanceledException) { return; } // app exiting; the marker resumes the handoff next start
         catch (Exception ex)
         {
-            Log.Write($"Update {staged.Tag}: handoff error: {ex}");
+            Log.Write($"Update {handoff.Update.Tag}: handoff error: {ex}");
             try { _host.EndHold("update handoff error"); } catch { }
             outcome = HandoffOutcome.LaunchFailed;
         }
 
+        var staged = handoff.Update; // the version it ended with (a higher one may have replaced the first)
         switch (outcome)
         {
             case HandoffOutcome.Abandoned:
@@ -329,11 +412,11 @@ internal sealed class Updater : IDisposable
                 if (ReadAttempts(staged) >= MaxLaunchAttempts)
                 {
                     Discard(staged);
-                    SetResult($"{staged.Tag}: handoff failed {MaxLaunchAttempts} times; discarded (the next check downloads it again)");
+                    ShowNote($"{staged.Tag}: handoff failed {MaxLaunchAttempts} times; discarded (the next check downloads it again)");
                 }
                 else
                 {
-                    SetResult($"{staged.Tag}: handoff failed; work resumed, retrying in {RetryAfterFailedLaunch.TotalMinutes:0} min");
+                    ShowNote($"{staged.Tag}: handoff failed; work resumed, retrying in {RetryAfterFailedLaunch.TotalMinutes:0} min");
                     _retryTimer.Change(RetryAfterFailedLaunch, Timeout.InfiniteTimeSpan);
                 }
                 break;
@@ -348,7 +431,7 @@ internal sealed class Updater : IDisposable
         {
             if (HandoffActive) return;
             var staged = FindUnfinishedHandoff();
-            if (staged != null) StartHandoff(staged, skipWindowWait: false);
+            if (staged != null) OfferHandoff(staged, skipWindowWait: false);
         }
         catch (Exception ex) { Log.Write("Update retry failed: " + ex.Message); }
     }
@@ -450,7 +533,7 @@ internal sealed class Updater : IDisposable
             if (!Directory.Exists(UpdatesDir)) return;
             foreach (var d in Directory.GetDirectories(UpdatesDir))
             {
-                var v = ParseVersion(Path.GetFileName(d));
+                var v = Versions.Parse(Path.GetFileName(d));
                 if (v == null || v <= RunningVersion)
                     try { Directory.Delete(d, true); } catch { /* still in use; next time */ }
             }

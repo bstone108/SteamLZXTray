@@ -60,8 +60,8 @@ internal sealed partial class Engine
     private void WorkerMain()
     {
         ApplyLowPriority();
-        // A handoff resumed at startup holds the engine before it starts: nothing is scanned or compressed first.
-        if (_updateHold) ParkForUpdate();
+        // A handoff resumed at startup, or data from a newer version, holds the engine before it starts: nothing runs first.
+        if (MustPark) Park();
         if (_stop) return;
         Thread.Sleep(3000); // let library discovery + sampler warm up
         if (_state.ActiveRun == RunKind.None)
@@ -76,10 +76,10 @@ internal sealed partial class Engine
         {
             try
             {
-                // Update handoff: the walk stopped at a file boundary; wait here until the installer stops us.
-                if (_updateHold)
+                // Update handoff or newer data: the walk stopped at a file boundary; wait here.
+                if (MustPark)
                 {
-                    ParkForUpdate();
+                    Park();
                     continue;
                 }
 

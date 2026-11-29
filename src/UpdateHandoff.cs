@@ -48,6 +48,9 @@ internal sealed class UpdateHandoff
     private readonly Func<StagedUpdate, Task?> _launch;
     private readonly Action<string> _status;
     private readonly TimeSpan _poll;
+    private readonly object _lock = new();
+    private StagedUpdate _update;   // guarded by _lock; a higher version may replace it until committed
+    private bool _holding, _committed; // guarded by _lock
     private volatile bool _skipWindowWait;
 
     /// <param name="verify">True if the staged exe still matches its SHA256SUMS.txt.</param>
@@ -56,7 +59,7 @@ internal sealed class UpdateHandoff
     public UpdateHandoff(StagedUpdate update, IUpdateHost host, Func<StagedUpdate, bool> verify, Func<StagedUpdate, Task?> launch,
         Action<string> status, TimeSpan? windowPoll = null)
     {
-        Update = update;
+        _update = update;
         _host = host;
         _verify = verify;
         _launch = launch;
@@ -64,33 +67,58 @@ internal sealed class UpdateHandoff
         _poll = windowPoll ?? TimeSpan.FromSeconds(1);
     }
 
-    public StagedUpdate Update { get; }
+    /// <summary>The update this handoff will install (a higher version can replace it until the launch is committed).</summary>
+    public StagedUpdate Update { get { lock (_lock) return _update; } }
+
+    /// <summary>True once the staged exe is being verified and launched (or the handoff ended): it can no longer be replaced.</summary>
+    public bool Committed { get { lock (_lock) return _committed; } }
 
     /// <summary>--update / Install now: don't wait for the window to close (the window is still locked to Status once paused).</summary>
     public void SkipWindowWait() => _skipWindowWait = true;
 
+    /// <summary>
+    /// Switch to a higher version staged meanwhile (keep the higher one). False once committed; the caller then waits for
+    /// this handoff to finish. The pause, if already in place, carries over.
+    /// </summary>
+    public bool TryReplace(StagedUpdate higher, bool skipWindowWait)
+    {
+        bool holding;
+        lock (_lock)
+        {
+            if (_committed) return false;
+            _update = higher;
+            holding = _holding;
+        }
+        if (skipWindowWait) SkipWindowWait();
+        if (holding) _host.BeginHold(higher.Tag); // the status shows the new version
+        return true;
+    }
+
     /// <summary>Runs the handoff. Cancellation (app exiting) stops it without resuming work.</summary>
     public async Task<HandoffOutcome> RunAsync(CancellationToken ct)
     {
-        string tag = Update.Tag;
-
         // 1. Wait for the window to be closed.
-        bool announced = false;
+        string announced = "";
         while (!_skipWindowWait && _host.WindowOpen)
         {
-            if (!_host.AutoInstallAllowed) return Abandon(tag);
-            if (!announced) { _status($"{tag} downloaded and verified; will install when the window is closed"); announced = true; }
+            if (!_host.AutoInstallAllowed) return Abandon(Update.Tag);
+            if (announced != Update.Tag) { announced = Update.Tag; _status($"{announced} downloaded and verified; will install when the window is closed"); }
             await Task.Delay(_poll, ct);
         }
-        if (!_skipWindowWait && !_host.AutoInstallAllowed) return Abandon(tag);
+        if (!_skipWindowWait && !_host.AutoInstallAllowed) return Abandon(Update.Tag);
 
         // 2. Pause: no new queue items; wait for Windows to finish the current file.
+        string tag;
+        lock (_lock) { _holding = true; tag = _update.Tag; }
         _status($"{tag} ready; waiting for the current file to finish before exiting for the update");
         _host.BeginHold(tag);
         await _host.WaitUntilHeldAsync(ct);
 
-        // 3. Re-verify right before launch (the file may have changed while we waited).
-        if (!_verify(Update))
+        // 3. Commit to the highest staged version, then re-verify it right before launch (it may have changed meanwhile).
+        StagedUpdate update;
+        lock (_lock) { _committed = true; update = _update; }
+        tag = update.Tag;
+        if (!_verify(update))
         {
             _status($"{tag} staged copy failed re-verification; discarded and resumed work");
             _host.EndHold("staged update failed re-verification");
@@ -100,7 +128,7 @@ internal sealed class UpdateHandoff
         // 4. Hand off.
         _host.SaveState();
         _status($"{tag}: paused for update (current file finished); starting the installer");
-        var installerExited = _launch(Update);
+        var installerExited = _launch(update);
         if (installerExited == null)
         {
             _host.EndHold("the installer could not be started");
@@ -117,6 +145,7 @@ internal sealed class UpdateHandoff
 
     private HandoffOutcome Abandon(string tag)
     {
+        lock (_lock) _committed = true; // finished: a later offer starts a new handoff instead of joining this one
         _status($"{tag} staged; automatic install was turned off, not installing");
         return HandoffOutcome.Abandoned;
     }

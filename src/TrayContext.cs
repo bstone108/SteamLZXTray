@@ -4,9 +4,11 @@ namespace SteamLZXTray;
 
 /// <summary>
 /// Tray-only application context. The window is created hidden and shown on icon click.
-/// Also the host of an update handoff (<see cref="IUpdateHost"/>): pausing the engine and locking the window to Status.
+/// Also the host of an update handoff (<see cref="IUpdateHost"/>: pausing the engine and locking the window to Status),
+/// of the single-instance link (<see cref="IInstanceLinkHost"/>: version exchange with a copy launched by hand), and the
+/// reaction to data from a newer version (<see cref="DataGuard"/>: pause, update or warn).
 /// </summary>
-internal sealed class TrayContext : ApplicationContext, IUpdateHost
+internal sealed class TrayContext : ApplicationContext, IUpdateHost, IInstanceLinkHost
 {
     private readonly NotifyIcon _tray;
     private readonly IconSet _icons = new();
@@ -18,6 +20,8 @@ internal sealed class TrayContext : ApplicationContext, IUpdateHost
     private readonly RegisteredWaitHandle _showWait;
     private readonly RegisteredWaitHandle _updateWait;
     private readonly RegisteredWaitHandle _exitWait;
+    private readonly InstanceLinkServer _link;
+    private int _newerDataHandled;
     private bool _exiting;
     private int _frame;
     private Icon? _currentIcon;
@@ -34,6 +38,9 @@ internal sealed class TrayContext : ApplicationContext, IUpdateHost
         // resumes on this old version; the handoff runs first and the new version carries on.
         var unfinished = Updater.FindUnfinishedHandoff();
         if (unfinished != null) BeginHold(unfinished.Tag);
+        // Data from a newer version: no work at all (nothing could be saved); the recovery starts once the tray is up.
+        var newerData = DataGuard.NewerVersion;
+        if (newerData != null) _engine.HoldForNewerData(newerData);
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open", null, (_, _) => ShowWindow());
@@ -67,6 +74,9 @@ internal sealed class TrayContext : ApplicationContext, IUpdateHost
         _anim.Start();
         _engine.Start();
         if (unfinished != null) _updater.ResumeHandoff(unfinished);
+        _link = new InstanceLinkServer(InstanceLink.PipeName, this);
+        DataGuard.NewerDataFound += v => ThreadPool.QueueUserWorkItem(_ => OnNewerData(v));
+        if (newerData != null) OnNewerData(newerData);
 
         _updater.UpdateAvailable += tag =>
         {
@@ -120,6 +130,49 @@ internal sealed class TrayContext : ApplicationContext, IUpdateHost
     }
 
     public void SaveState() => _engine.SaveNow(); // never throws
+
+    // ------------------------------------------------------------------ IInstanceLinkHost
+
+    public Version Running => Updater.RunningVersion;
+    public Version? Pending => _updater.PendingVersion;
+
+    public void ShowWindow(string reason)
+    {
+        Log.Write($"Instance link: {reason}; showing the window.");
+        try { _form.BeginInvoke(new Action(ShowWindow)); } catch { }
+    }
+
+    public OfferResult OfferStaged(Version version, string dir)
+    {
+        var result = _updater.OfferManualStaged(version, dir);
+        if (result is OfferResult.Started or OfferResult.Replaced)
+            ShowWindow($"launched copy {Versions.Format(version)} staged; installing after the current file");
+        return result;
+    }
+
+    // ------------------------------------------------------------------ data from a newer version
+
+    /// <summary>Pause (for good), then update to at least that version if automatic install is on; otherwise, or if no
+    /// such release exists, tell the user which version to install.</summary>
+    private async void OnNewerData(Version newer)
+    {
+        if (Interlocked.Exchange(ref _newerDataHandled, 1) == 1) return;
+        _engine.HoldForNewerData(newer);
+        _updater.RequiredVersion = newer;
+        string need = Versions.Format(newer);
+        try
+        {
+            if (AutoInstallAllowed)
+            {
+                await _updater.CheckAsync(forceInstall: false);
+                if (_updater.HandoffActive) return; // installing a release at least that new
+            }
+            else _updater.ShowNote($"automatic install is off; install version {need} or later (the data is from it)");
+        }
+        catch (Exception ex) { Log.Write("Newer-data update check failed: " + ex.Message); }
+        string msg = $"Paused: your settings are from version {need}, newer than this one ({AppInfo.Version}). Install version {need} or later.";
+        try { _form.BeginInvoke(new Action(() => _tray.ShowBalloonTip(10000, "Steam LZX Tray", msg, ToolTipIcon.Warning))); } catch { }
+    }
 
     // ------------------------------------------------------------------
 
@@ -190,6 +243,7 @@ internal sealed class TrayContext : ApplicationContext, IUpdateHost
             _showWait.Unregister(null);
             _updateWait.Unregister(null);
             _exitWait.Unregister(null);
+            _link.Dispose();
             _updater.Dispose();
             _anim.Dispose();
             _tray.Dispose();

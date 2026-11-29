@@ -59,6 +59,7 @@ internal sealed class SkipList
         lock (_lock)
         {
             _map[path] = (size, mtime);
+            if (!DataGuard.AllowWrite(AppPaths.SkipList)) return;
             try
             {
                 byte[] bytes = Encoding.UTF8.GetBytes($"{size}|{mtime}|{reason.Replace('|', '/')}|{path}\r\n");
@@ -88,6 +89,7 @@ internal sealed class SkipList
             var drop = _map.Keys.Where(p => PathIsUnderRoot(p, root)).ToList();
             if (drop.Count == 0) return 0;
             foreach (var k in drop) _map.Remove(k);
+            if (!DataGuard.AllowWrite(AppPaths.SkipList)) return drop.Count;
             try
             {
                 if (_map.Count == 0)
@@ -106,6 +108,7 @@ internal sealed class SkipList
         lock (_lock)
         {
             _map.Clear();
+            if (!DataGuard.AllowWrite(AppPaths.SkipList)) return;
             try { File.Delete(AppPaths.SkipList); } catch { /* ignore */ }
         }
     }

@@ -32,8 +32,10 @@ internal static class AtomicJson
 
     private static readonly object WriteLock = new();
 
+    /// <summary>Writes the file, unless <see cref="DataGuard"/> says it belongs to a newer version (then nothing is written).</summary>
     public static void Save<T>(string path, T value)
     {
+        if (!DataGuard.AllowWrite(path)) return;
         byte[] data = JsonSerializer.SerializeToUtf8Bytes(value, Options);
         string tmp = path + ".tmp";
         string bak = path + ".bak";
