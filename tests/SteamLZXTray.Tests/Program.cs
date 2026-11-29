@@ -31,6 +31,8 @@ var tests = new (string Name, Action Body)[]
     ("Load with pre-checked items: Pending (red), FIFO at the front, preempts; Complete stays green", PreCheckedAtLoad),
     ("Pre-checked item from a .07-era state.json (no Pending/Complete fields) becomes Pending", LegacyCheckedBecomesPending),
     ("Unchecking clears flags and queues normal compression: persisted, FIFO, no duplicates, not a decompress", UncheckQueuesCompress),
+    ("Exclusion list rows: unchecked default, checked Pending red, Complete green", RowKinds),
+    ("Exclusion list: only a click on the checkbox toggles, not the rest of the row", CheckboxHitTest),
     ("WOF backing parse: LZX vs other algorithm/provider (bytes captured from Windows)", WofBackingParse),
     ("Saved bytes come from real allocation before/after, never phantom", WofSavedBytes),
 };
@@ -628,4 +630,29 @@ static void UncheckQueuesCompress()
         Check(back.IsDecompressPending(nd), "re-check is Pending again");
     }
     finally { foreach (var f in new[] { path, path + ".bak", path + ".tmp" }) File.Delete(f); }
+}
+
+static void RowKinds()
+{
+    Check(GameListRows.Classify(false, false, false) == GameRowKind.Default, "unchecked is the default look");
+    Check(GameListRows.Classify(false, true, true) == GameRowKind.Default, "unchecked ignores stale flags");
+    Check(GameListRows.Classify(true, true, false) == GameRowKind.Pending, "checked + Pending is red");
+    Check(GameListRows.Classify(true, false, false) == GameRowKind.Pending, "checked and not yet Complete is red");
+    Check(GameListRows.Classify(true, false, true) == GameRowKind.Complete, "checked + Complete is green");
+    Check(GameListRows.Classify(true, true, true) == GameRowKind.Pending, "Pending wins over a stale Complete");
+}
+
+static void CheckboxHitTest()
+{
+    var row = new System.Drawing.Rectangle(0, 40, 300, 18);   // the 3rd row of a list
+    var glyph = new System.Drawing.Size(13, 13);
+    var box = GameListRows.CheckboxRect(row, glyph);
+    Check(box.X == GameListRows.GlyphLeft && box.Y == 40 + (18 - 13) / 2 && box.Size == glyph, "glyph rectangle");
+    var centre = new System.Drawing.Point(box.X + box.Width / 2, box.Y + box.Height / 2);
+    Check(GameListRows.IsOnCheckbox(centre, row, glyph), "centre of the checkbox toggles");
+    Check(GameListRows.IsOnCheckbox(new System.Drawing.Point(box.Left - 1, centre.Y), row, glyph), "a pixel of slop around the glyph still counts");
+    Check(!GameListRows.IsOnCheckbox(new System.Drawing.Point(150, centre.Y), row, glyph), "the game name does not toggle");
+    Check(!GameListRows.IsOnCheckbox(new System.Drawing.Point(290, centre.Y), row, glyph), "the right end of the row does not toggle");
+    Check(!GameListRows.IsOnCheckbox(new System.Drawing.Point(centre.X, row.Y - 1), row, glyph), "a point above the row (previous row) does not toggle");
+    Check(!GameListRows.IsOnCheckbox(new System.Drawing.Point(centre.X, row.Bottom), row, glyph), "a point below the row (next row) does not toggle");
 }
