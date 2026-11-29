@@ -52,6 +52,7 @@ var tests = new (string Name, Action Body)[]
     ("Data guard: data from a newer version is never written, reported once", DataGuardNewerData),
     ("Data guard: update handoff (old exits, new stamps) never trips the old or the new copy", DataGuardHandoffNoFalseTrip),
     ("Cleanup after an update: old/current update folders, installer leftovers and old extraction folders go; newer staged, data and current stay", LeftoverCleanupRules),
+    ("Cleanup keeps the running build's extraction folder: bundle ID read from the exe, else loaded folder, else newest", ExtractFolderToKeep),
 };
 
 int failed = 0;
@@ -989,6 +990,59 @@ static void LeftoverCleanupRules()
         foreach (var k in kept) Check(File.Exists(k), "should be kept: " + k);
         Check(r.Removed.Count == gone.Length && r.InUse == 0 && r.Bytes >= 2000, $"result: {r.Removed.Count} removed, {r.Bytes} bytes, {r.InUse} in use");
         Check(Directory.GetDirectories(extract).All(d => !Path.GetFileName(d).Contains(".del-")), "no renamed-aside folders left");
+    }
+    finally { try { Directory.Delete(root, true); } catch { } }
+}
+
+static void ExtractFolderToKeep()
+{
+    string root = Path.Combine(Path.GetTempPath(), "lzxextract-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        // A fake single-file exe: host bytes, the 8-byte header offset + bundle signature (split across a 1 MB read
+        // boundary), more payload, then the header: major, minor, file count, bundle ID.
+        byte[] sig = { 0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0, 0x32,
+                       0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae };
+        Directory.CreateDirectory(root);
+        string exe = Path.Combine(root, "SteamLZXTray.exe");
+        using (var w = new BinaryWriter(File.Create(exe)))
+        {
+            w.Write(new byte[(1 << 20) - 8 - 10]);
+            long offsetPos = w.BaseStream.Position;
+            w.Write(0L);
+            w.Write(sig);
+            w.Write(new byte[5000]);
+            long header = w.BaseStream.Position;
+            w.Write(6u); w.Write(0u); w.Write(227); w.Write("NytCdyC-PueK");
+            w.BaseStream.Position = offsetPos;
+            w.Write(header);
+        }
+        Check(LeftoverCleanup.BundleId(exe) == "NytCdyC-PueK", "bundle ID read from the exe: " + LeftoverCleanup.BundleId(exe));
+        string plain = Path.Combine(root, "plain.exe");
+        File.WriteAllBytes(plain, new byte[4096]);
+        Check(LeftoverCleanup.BundleId(plain) == null, "a non-bundle exe has no bundle ID");
+        Check(LeftoverCleanup.BundleId(Path.Combine(root, "missing.exe")) == null, "a missing exe has no bundle ID");
+
+        string extract = Path.Combine(root, ".net", "SteamLZXTray");
+        foreach (var (name, age) in new[] { ("Odlz0hL85ElB", 30), ("NytCdyC-PueK", 20), ("newestOther", 10) })
+        {
+            var d = Directory.CreateDirectory(Path.Combine(extract, name));
+            File.WriteAllBytes(Path.Combine(d.FullName, "lib.dll"), new byte[100]);
+            d.CreationTimeUtc = DateTime.UtcNow.AddMinutes(-age);
+        }
+
+        Check(LeftoverCleanup.KeepExtractDir(extract, "NytCdyC-PueK", Path.Combine(extract, "newestOther")) == Path.Combine(extract, "NytCdyC-PueK"),
+            "the bundle ID wins over everything else");
+        Check(LeftoverCleanup.KeepExtractDir(extract, null, Path.Combine(extract, "Odlz0hL85ElB")) == Path.Combine(extract, "Odlz0hL85ElB"),
+            "without a bundle ID, the folder a loaded library came from");
+        Check(LeftoverCleanup.KeepExtractDir(extract, null, null) == Path.Combine(extract, "newestOther"), "otherwise the newest folder");
+        Check(LeftoverCleanup.KeepExtractDir(Path.Combine(root, "none"), null, null) == null, "no extraction folder at all");
+
+        // End to end: exactly one folder (the running build's) is left.
+        string install = Path.Combine(root, "Programs"), updates = Path.Combine(root, "updates");
+        LeftoverCleanup.Run(install, updates, extract, new Version(2026, 11, 29, 1), LeftoverCleanup.KeepExtractDir(extract, LeftoverCleanup.BundleId(exe), null));
+        var left = Directory.GetDirectories(extract).Select(Path.GetFileName).ToArray();
+        Check(left.Length == 1 && left[0] == "NytCdyC-PueK", "left after cleanup: " + string.Join(", ", left));
     }
     finally { try { Directory.Delete(root, true); } catch { } }
 }

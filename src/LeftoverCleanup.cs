@@ -17,7 +17,7 @@ internal static class LeftoverCleanup
     /// <summary>Clean everything for the running app. Logs one line when something was removed.</summary>
     public static Result RunForApp(string installDir, string updatesDir, Version running)
     {
-        var result = Run(installDir, updatesDir, ExtractBase, running, CurrentExtractDir());
+        var result = Run(installDir, updatesDir, ExtractBase, running, KeepExtractDir(ExtractBase, BundleId(Environment.ProcessPath), LoadedExtractDir()));
         if (result.Removed.Count > 0)
             Log.Write($"Cleanup: removed {result.Removed.Count} leftover old binar{(result.Removed.Count == 1 ? "y" : "ies")} ({Fmt.Bytes(result.Bytes)}): {string.Join(", ", result.Removed.Select(Path.GetFileName))}" +
                       (result.InUse > 0 ? $"; {result.InUse} still in use, retried later." : "."));
@@ -59,8 +59,76 @@ internal static class LeftoverCleanup
         return new Result(removed, bytes, inUse);
     }
 
-    /// <summary>This process's extraction folder (where its native libraries were loaded from), or null.</summary>
-    private static string? CurrentExtractDir()
+    /// <summary>
+    /// The extraction folder to keep for the running build. The host extracts to &lt;base&gt;\&lt;bundle ID&gt;, so the bundle ID read from
+    /// our own exe names it exactly. Failing that, the folder a loaded native library came from; failing that, the newest folder.
+    /// </summary>
+    public static string? KeepExtractDir(string extractBase, string? bundleId, string? loadedDir)
+    {
+        if (!string.IsNullOrEmpty(bundleId)) return Path.Combine(extractBase, bundleId);
+        if (loadedDir != null) return loadedDir;
+        try
+        {
+            var dir = new DirectoryInfo(extractBase);
+            return dir.Exists ? dir.GetDirectories().OrderByDescending(d => d.CreationTimeUtc).FirstOrDefault()?.FullName : null;
+        }
+        catch { return null; }
+    }
+
+    // SHA-256 of ".net core bundle": the single-file host's marker, preceded by the 8-byte offset of the bundle header.
+    private static readonly byte[] BundleSignature =
+    {
+        0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0, 0x32,
+        0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae,
+    };
+
+    /// <summary>
+    /// The bundle ID of a single-file exe (the name of its extraction folder), read from the bundle header: major, minor,
+    /// file count, then the ID as a length-prefixed string. Null if the file isn't a single-file bundle or can't be read.
+    /// </summary>
+    public static string? BundleId(string? exePath)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return null;
+            using var fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long sigPos = Find(fs, BundleSignature);
+            if (sigPos < 8) return null;
+
+            using var r = new BinaryReader(fs);
+            fs.Position = sigPos - 8;
+            long header = r.ReadInt64();
+            if (header <= 0 || header >= fs.Length) return null;
+            fs.Position = header;
+            r.ReadUInt32(); r.ReadUInt32(); r.ReadInt32();   // major, minor, file count
+            string id = r.ReadString();
+            return id.Length is > 0 and <= 64 && id.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 ? id : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Position of the first occurrence of <paramref name="pattern"/> in the stream, or -1.</summary>
+    private static long Find(Stream s, byte[] pattern)
+    {
+        var buf = new byte[1 << 20];
+        int carry = 0;
+        long bufStart = 0;
+        s.Position = 0;
+        while (true)
+        {
+            int n = s.Read(buf, carry, buf.Length - carry);
+            if (n <= 0) return -1;
+            int len = carry + n;
+            int i = buf.AsSpan(0, len).IndexOf(pattern);
+            if (i >= 0) return bufStart + i;
+            carry = Math.Min(pattern.Length - 1, len);
+            Array.Copy(buf, len - carry, buf, 0, carry);
+            bufStart += len - carry;
+        }
+    }
+
+    /// <summary>The extraction folder a loaded native library came from, or null (a WinForms build usually loads none).</summary>
+    private static string? LoadedExtractDir()
     {
         try
         {
