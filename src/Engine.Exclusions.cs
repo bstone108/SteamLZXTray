@@ -237,6 +237,7 @@ internal sealed partial class Engine
         if (purged > 0)
             Log.Write($"Purged {purged} skip-list entries for {u.DisplayName}.");
         lock (_lock) _state.DecompressStuck = false;
+        SetGameSavings(u.Key, null); // nothing is compressed any more: this game's saved figure is 0
         Log.Write($"{u.DisplayName}: decompressed {removed} file(s).");
         return true;
     }

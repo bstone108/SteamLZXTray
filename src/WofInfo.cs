@@ -33,4 +33,11 @@ internal static class WofInfo
     /// <summary>Real bytes saved: allocation before minus allocation after (never negative).</summary>
     public static long SavedBytes(long allocBefore, long allocAfter) =>
         allocBefore > allocAfter && allocAfter >= 0 ? allocBefore - allocAfter : 0;
+
+    /// <summary>
+    /// What one file contributes to a game's saved figure: logical size minus size on disk, only when the real WOF
+    /// query says LZX and the allocation really is smaller. Everything else (plain files, other algorithms) is 0.
+    /// </summary>
+    public static long CountedSavings(long logicalSize, long allocation, WofState state) =>
+        state == WofState.BackedLzx && allocation >= 0 && allocation < logicalSize ? logicalSize - allocation : 0;
 }

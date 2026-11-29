@@ -15,6 +15,7 @@
     <Compile Include="../../src/GameLog.cs" Link="src/GameLog.cs" />
     <Compile Include="../../src/Log.cs" Link="src/Log.cs" />
     <Compile Include="../../src/RunState.cs" Link="src/RunState.cs" />
+    <Compile Include="../../src/Savings.cs" Link="src/Savings.cs" />
     <Compile Include="../../src/SkipList.cs" Link="src/SkipList.cs" />
     <Compile Include="../../src/Vdf.cs" Link="src/Vdf.cs" />
     <Compile Include="../../src/WofInfo.cs" Link="src/WofInfo.cs" />

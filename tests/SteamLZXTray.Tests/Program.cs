@@ -22,6 +22,14 @@ var tests = new (string Name, Action Body)[]
     ("Exclusion prune keeps Steam keys when Steam or the library is unavailable", ExclusionPruneIsConservative),
     ("Exclusion list flags: check is Pending only; uncheck clears Pending and Complete", GameListFlagsCheckUncheck),
     ("Skip list PathIsUnderRoot matches a game folder and not a sibling", SkipListPathIsUnderRoot),
+    ("Full scan due: 7+ days since LastFullScanDate (Chicago dates), seed 2026-11-28 -> 2026-12-05", FullScanDueLogic),
+    ("America/Chicago date for the full-scan day", ChicagoDate),
+    ("Migration: LastFullScanDate seeding and bad values", MigrateFullScanDate),
+    ("Total is the sum of per-game figures; negatives ignored", TotalIsSum),
+    ("Per-file counted savings: LZX only, real allocation", CountedSavingsRules),
+    ("Baseline migration resets old counters/flags, keeps checked set and preferences, asks for a full scan, once", BaselineMigration),
+    ("Load with pre-checked items: Pending (red), FIFO at the front, preempts; Complete stays green", PreCheckedAtLoad),
+    ("Pre-checked item from a .07-era state.json (no Pending/Complete fields) becomes Pending", LegacyCheckedBecomesPending),
     ("WOF backing parse: LZX vs other algorithm/provider (bytes captured from Windows)", WofBackingParse),
     ("Saved bytes come from real allocation before/after, never phantom", WofSavedBytes),
 };
@@ -78,7 +86,7 @@ static void RunStatePropertyNames()
     {
         "ActiveRun", "RunStartedUtc", "CurrentUnitKey", "LastCompletedRelPath", "CurrentUnitIncomplete",
         "TriggeredUnitKeys", "PendingTriggerKeys", "LastScheduledRunUtc", "LastRunCompletedUtc",
-        "TotalBytesSaved", "TotalFilesCompressed", "RunBytesSaved", "RunFilesProcessed", "RunFilesCompressed",
+        "GameSavings", "LastFullScanDate", "FullScanActive", "DataBaseline", "RunFullScanNow", "RunBytesSaved", "RunFilesProcessed", "RunFilesCompressed",
         "HasPassStartSnapshot", "IgnoreGameLogForPass", "PassStartSnapshot", "HasLastKnownSteamState", "LastKnownSteamState",
         "PendingGameListActions", "CompletedDecompressKeys", "DecompressStuck",
     }, "state.json");
@@ -104,7 +112,9 @@ static void LegacyStateLoads()
     Check(!s.HasPassStartSnapshot, "legacy pass must have no snapshot (triggers the one-time reset)");
     Check(!s.IgnoreGameLogForPass, "IgnoreGameLogForPass defaults to false");
     Check(!s.HasLastKnownSteamState && s.LastKnownSteamState.Count == 0, "no last-known baseline");
-    Check(s.TotalBytesSaved == 123456789 && s.TotalFilesCompressed == 42, "all-time totals kept");
+    Check(s.GameSavings.Count == 0 && s.TotalSavings() == (0, 0), "legacy lifetime totals are dropped (Total starts from per-game measurements)");
+    Check(s.LastFullScanDate == "2026-11-28", "LastFullScanDate seeded on upgrade");
+    Check(s.DataBaseline == 0, "legacy file is below the data baseline");
     Check(s.PendingTriggerKeys.Count == 1, "pending keys kept");
 }
 
@@ -144,13 +154,17 @@ static void RunStateRoundTrip()
     string path = Path.Combine(Path.GetTempPath(), "lzxtest-" + Guid.NewGuid().ToString("N") + ".json");
     try
     {
-        var s = new RunState { ActiveRun = RunKind.Manual, HasPassStartSnapshot = true, TotalBytesSaved = 9 };
+        var s = new RunState { ActiveRun = RunKind.Manual, HasPassStartSnapshot = true, RunBytesSaved = 9 };
+        s.GameSavings["L|1"] = new GameSavings { Files = 3, SavedBytes = 77 };
+        s.LastFullScanDate = "2026-12-05";
         s.PassStartSnapshot["L|1"] = new SteamGameState { Name = "A", BuildId = "2", StateFlags = 4 };
         AtomicJson.Save(path, s);
         AtomicJson.Save(path, s); // second save exercises the replace-with-backup path
         Check(File.Exists(path + ".bak"), "backup written");
         var back = RunState.Normalize(AtomicJson.Load(path, () => new RunState()));
-        Check(back.ActiveRun == RunKind.Manual && back.HasPassStartSnapshot && back.TotalBytesSaved == 9, "scalars");
+        Check(back.ActiveRun == RunKind.Manual && back.HasPassStartSnapshot && back.RunBytesSaved == 9, "scalars");
+        Check(back.GameSavings["l|1"].SavedBytes == 77 && back.TotalSavings() == (3, 77), "per-game savings persist (case-insensitive key)");
+        Check(back.LastFullScanDate == "2026-12-05", "LastFullScanDate persists");
         Check(back.PassStartSnapshot["l|1"].BuildId == "2", "snapshot entry");
         Check(File.ReadAllText(path).Contains("\"Manual\""), "enums stored as strings");
     }
@@ -451,4 +465,129 @@ static void WofSavedBytes()
     Check(WofInfo.SavedBytes(20414464, 20414464) == 0, "already compressed saves nothing");
     Check(WofInfo.SavedBytes(100, 200) == 0, "never negative");
     Check(WofInfo.SavedBytes(100, -1) == 0, "failed size query saves nothing");
+}
+
+static void FullScanDueLogic()
+{
+    var d = (int y, int m, int day) => new DateOnly(y, m, day);
+    Check(!SavingsMath.FullScanDue("2026-11-28", d(2026, 11, 28)), "same day");
+    Check(!SavingsMath.FullScanDue("2026-11-28", d(2026, 12, 4)), "6 days");
+    Check(SavingsMath.FullScanDue("2026-11-28", d(2026, 12, 5)), "exactly 7 days is due");
+    Check(SavingsMath.FullScanDue("2026-11-28", d(2026, 12, 20)), "long overdue");
+    Check(!SavingsMath.FullScanDue("2026-12-28", d(2027, 1, 3)), "year boundary, 6 days");
+    Check(SavingsMath.FullScanDue("2026-12-28", d(2027, 1, 4)), "year boundary, 7 days");
+    Check(SavingsMath.FullScanDue(null, d(2026, 11, 28)), "missing date is due");
+    Check(SavingsMath.FullScanDue("garbage", d(2026, 11, 28)), "unreadable date is due");
+    Check(!SavingsMath.FullScanDue("2026-12-05", d(2026, 11, 28)), "a future date (clock moved back) is not due");
+    Check(SavingsMath.NextFullScanDate("2026-11-28") == d(2026, 12, 5), "next due after the seed is 2026-12-05");
+    Check(SavingsMath.FormatDate(d(2026, 12, 5)) == "2026-12-05", "date format");
+}
+
+static void ChicagoDate()
+{
+    // 05:30 UTC on Nov 29 is 23:30 CST on Nov 28 (UTC-6); 06:00 UTC is already Nov 29 in Chicago.
+    Check(SavingsMath.ChicagoToday(new DateTime(2026, 11, 29, 5, 30, 0, DateTimeKind.Utc)) == new DateOnly(2026, 11, 28), "before Chicago midnight");
+    Check(SavingsMath.ChicagoToday(new DateTime(2026, 11, 29, 6, 0, 0, DateTimeKind.Utc)) == new DateOnly(2026, 11, 29), "after Chicago midnight");
+}
+
+static void MigrateFullScanDate()
+{
+    Check(SavingsMath.MigrateLastFullScanDate(null) == "2026-11-28", "null seeds");
+    Check(SavingsMath.MigrateLastFullScanDate("") == "2026-11-28", "empty seeds");
+    Check(SavingsMath.MigrateLastFullScanDate("nope") == "2026-11-28", "bad value seeds");
+    Check(SavingsMath.MigrateLastFullScanDate("2026-12-05") == "2026-12-05", "a valid date is kept");
+    var s = RunState.Normalize(new RunState { LastFullScanDate = "2026-12-05" });
+    Check(s.LastFullScanDate == "2026-12-05", "Normalize keeps a saved date");
+    Check(RunState.Normalize(new RunState()).LastFullScanDate == "2026-11-28", "Normalize seeds a missing date");
+}
+
+static void TotalIsSum()
+{
+    var s = new RunState();
+    s.GameSavings["a"] = new GameSavings { Files = 2, SavedBytes = 100 };
+    s.GameSavings["B"] = new GameSavings { Files = 3, SavedBytes = 250 };
+    Check(s.TotalSavings() == (5, 350), "sum of games");
+    s.GameSavings.Remove("a");
+    Check(s.TotalSavings() == (3, 250), "removing a game (uninstall / exclusion decompress) lowers Total, no drift");
+    s.GameSavings["neg"] = new GameSavings { Files = -4, SavedBytes = -9 };
+    var n = RunState.Normalize(s);
+    Check(n.TotalSavings() == (3, 250), "negative figures are clamped to 0 on load");
+    Check(SavingsMath.Total(null) == (0, 0), "null is empty");
+}
+
+static void CountedSavingsRules()
+{
+    Check(WofInfo.CountedSavings(43762540, 20414464, WofState.BackedLzx) == 23348076, "LZX file: logical minus allocation");
+    Check(WofInfo.CountedSavings(1000, 1000, WofState.BackedLzx) == 0, "no smaller allocation");
+    Check(WofInfo.CountedSavings(1000, 600, WofState.NotBacked) == 0, "NTFS-compressed or sparse file is not WOF");
+    Check(WofInfo.CountedSavings(1000, 600, WofState.BackedOther) == 0, "other WOF algorithm is not counted as LZX");
+    Check(WofInfo.CountedSavings(1000, 600, WofState.Unknown) == 0, "unknown is not counted");
+    Check(WofInfo.CountedSavings(1000, -1, WofState.BackedLzx) == 0, "failed size query is not counted");
+}
+
+static void BaselineMigration()
+{
+    var s = new RunState
+    {
+        ActiveRun = RunKind.Scheduled, CurrentUnitKey = "L|1", LastCompletedRelPath = "a", HasPassStartSnapshot = true,
+        IgnoreGameLogForPass = true, DecompressStuck = true, RunBytesSaved = 5, RunFilesProcessed = 9, RunFilesCompressed = 4,
+        HasLastKnownSteamState = true, DataBaseline = 0,
+    };
+    s.PassStartSnapshot["L|1"] = new SteamGameState { Name = "A", BuildId = "1", StateFlags = 4 };
+    s.LastKnownSteamState["L|2"] = new SteamGameState { Name = "B", BuildId = "7", StateFlags = 4 };
+    s.PendingTriggerKeys.Add("L|3");
+    s.GameSavings["L|1"] = new GameSavings { Files = 99, SavedBytes = 999 };
+    s.SetDecompressComplete("L|1");              // old Complete
+    s.SetGameListAction("gone|9", GameListAction.Decompress);
+    s.SetDecompressComplete("C:\\Folder");
+    Check(s.ApplyBaselineMigration(new[] { "L|1", "C:\\Folder", "l|1" }), "applies on a pre-baseline file");
+    Check(s.DataBaseline == RunState.CurrentDataBaseline, "baseline stamped");
+    Check(s.GameSavings.Count == 0 && s.TotalSavings() == (0, 0), "inflated saved/lifetime counters reset");
+    Check(s.CompletedDecompressKeys.Count == 0, "Complete flags reset");
+    Check(s.PendingGameListActions.Count == 2 && s.IsDecompressPending("L|1") && s.IsDecompressPending("C:\\Folder"),
+        "every checked game is Pending again (deduplicated), nothing else is queued");
+    Check(!s.DecompressStuck && !s.IgnoreGameLogForPass, "stuck warning and legacy reset flag cleared");
+    Check(s.ActiveRun == RunKind.None && !s.HasPassStartSnapshot && s.PassStartSnapshot.Count == 0 && s.CurrentUnitKey == null
+          && s.PendingTriggerKeys.Count == 0 && s.RunFilesProcessed == 0 && s.RunBytesSaved == 0, "old pass and triggers dropped");
+    Check(s.RunFullScanNow && !s.FullScanActive, "an immediate full scan is requested");
+    Check(s.HasLastKnownSteamState && s.LastKnownSteamState["L|2"].BuildId == "7", "last known Steam state is kept (no re-trigger storm)");
+    // Second start: nothing happens again.
+    s.GameSavings["L|1"] = new GameSavings { Files = 1, SavedBytes = 2 };
+    s.RunFullScanNow = false;
+    Check(!s.ApplyBaselineMigration(new[] { "X" }), "runs once");
+    Check(s.TotalSavings() == (1, 2) && !s.RunFullScanNow && s.PendingGameListActions.Count == 2, "second start changes nothing");
+}
+
+static void PreCheckedAtLoad()
+{
+    string nd = "c:\\program files (x86)\\steam|17710", a = "d:\\steamlibrary|1", b = "C:\\Games\\Folder";
+    var s = new RunState();
+    s.SetPendingDecompress("already|1");              // queued earlier: stays first
+    s.SetDecompressComplete(a);                        // verified earlier: stays Complete (green)
+    var added = s.EnsurePendingForChecked(new[] { nd, a, b, "ALREADY|1", nd.ToUpperInvariant() });
+    Check(added.Count == 2 && added[0] == nd && added[1] == b, "only the unchecked-flag games are added, in checked order, no duplicates");
+    Check(s.IsDecompressPending(nd) && !s.IsDecompressComplete(nd), "pre-checked ND is Pending and not Complete (the row is red)");
+    Check(s.IsDecompressComplete(a) && !s.IsDecompressPending(a), "a verified Complete game stays green and is not re-queued");
+    var keys = s.GameListKeys(GameListAction.Decompress);
+    Check(keys.Count == 3 && keys[0] == "already|1" && keys[1] == nd && keys[2] == b, "FIFO among pending: existing first, then checked order");
+    Check(s.GameListKeys(GameListAction.Decompress).Count > 0, "a non-empty Pending queue is what preempts a running pass and wakes the worker");
+    Check(s.EnsurePendingForChecked(new[] { nd, a, b }).Count == 0, "idempotent: a second load adds nothing and does not reorder");
+    Check(s.GameListKeys(GameListAction.Decompress).SequenceEqual(keys), "order unchanged");
+}
+
+static void LegacyCheckedBecomesPending()
+{
+    // Shape from Stone-Gamer: .07 state.json, ND checked in settings.json, no Pending/Complete fields at all.
+    var s = RunState.Normalize(LoadJson("""
+        { "ActiveRun": "Scheduled", "CurrentUnitKey": "c:\\program files (x86)\\steam|205100", "HasPassStartSnapshot": true, "IgnoreGameLogForPass": true }
+        """, () => new RunState()));
+    Check(s.PendingGameListActions.Count == 0 && s.CompletedDecompressKeys.Count == 0, "legacy file has neither list");
+    s.ApplyBaselineMigration(new[] { "c:\\program files (x86)\\steam|17710" });
+    Check(s.IsDecompressPending("c:\\program files (x86)\\steam|17710"), "baseline migration puts the checked ND on Pending");
+    // A .09-style file whose ND carries a Complete flag from the false 'decompressed' result.
+    var s9 = new RunState();
+    s9.SetDecompressComplete("c:\\program files (x86)\\steam|17710");
+    Check(s9.ApplyBaselineMigration(new[] { "c:\\program files (x86)\\steam|17710" }), "pre-baseline file migrates");
+    Check(s9.IsDecompressPending("c:\\program files (x86)\\steam|17710") && !s9.IsDecompressComplete("c:\\program files (x86)\\steam|17710"),
+        "migration turns a false Complete back into Pending");
 }

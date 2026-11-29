@@ -180,7 +180,7 @@ internal sealed partial class MainForm : Form
         _valQueued = Row("Queued Steam updates:");
         _valGames = Row("Fully compressed:");
         _valRun = Row("This pass:");
-        _valAllTime = Row("All time:");
+        _valAllTime = Row("Total:");
         _valSkip = Row("Skip list:");
         _valCpu = Row("CPU (other apps):");
         _valDriveOther = Row("Drive (other apps):");

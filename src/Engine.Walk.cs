@@ -257,9 +257,8 @@ internal sealed partial class Engine
         lock (_lock)
         {
             _state.RunFilesCompressed++;
-            _state.TotalFilesCompressed++;
             _state.RunBytesSaved += saved;
-            _state.TotalBytesSaved += saved;
+            AddGameSaved(saved);
         }
     }
 

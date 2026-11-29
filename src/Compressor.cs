@@ -58,6 +58,34 @@ internal static class FileOps
     /// </summary>
     public static bool IsWofCompressed(in FileEntry e) => e.IsReparse && e.ReparseTag == Native.IO_REPARSE_TAG_WOF;
 
+    /// <summary>
+    /// Real per-game measurement. For every regular file: GetCompressedFileSize (size on disk); only when it is below
+    /// the logical size is the WOF filter asked, and a file counts only if it really reports WOF LZX. The saved figure
+    /// is the sum of logical minus size on disk over those files. <paramref name="proceed"/> is polled per file
+    /// (pause / abort); returns false if it said stop.
+    /// </summary>
+    public static bool MeasureDir(string dir, bool recursive, Func<bool> proceed, ref long files, ref long saved)
+    {
+        var entries = List(dir, out _);
+        foreach (var e in entries)
+        {
+            string full = Path.Combine(dir, e.Name);
+            if (e.IsDirectory)
+            {
+                if (e.IsReparse || !recursive) continue;
+                if (!MeasureDir(full, recursive, proceed, ref files, ref saved)) return false;
+                continue;
+            }
+            if (e.Size <= 0 || (e.IsReparse && !IsWofCompressed(e))) continue;
+            if (!proceed()) return false;
+            long alloc = Native.CompressedSize(full);
+            if (alloc < 0 || alloc >= e.Size) continue;
+            long s = WofInfo.CountedSavings(e.Size, alloc, QueryWof(full, out _));
+            if (s > 0) { files++; saved += s; }
+        }
+        return true;
+    }
+
     /// <summary>Ask the WOF filter (FSCTL_GET_EXTERNAL_BACKING) whether an open file is compressed, and how.</summary>
     public static WofState QueryWof(SafeFileHandle h, out int err)
     {

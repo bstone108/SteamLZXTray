@@ -65,6 +65,10 @@ internal sealed partial class Engine
             RunGuarded("Startup ACF scan", () => ScanSteamManifests("Startup"));
         else
             Log.Write("Startup ACF scan skipped (a pass is already in progress; the pass snapshot and end-of-pass full scan will cover updates).");
+        // Games with no measured figure yet (after the baseline upgrade, a new game) get measured once. A pass in
+        // progress or a requested full scan measures its own games.
+        if (_state.ActiveRun == RunKind.None && !_state.RunFullScanNow)
+            RunGuarded("Measure saved space", () => MeasureMissingSavings());
         while (!_stop)
         {
             try
@@ -102,7 +106,7 @@ internal sealed partial class Engine
                         }
                     }
                     if (triggered != null) StartRun(RunKind.Triggered, triggered);
-                    else if (ScheduleDue()) StartRun(RunKind.Scheduled, null);
+                    else if (_state.RunFullScanNow || ScheduleDue()) StartRun(RunKind.Scheduled, null);
                 }
 
                 if (_state.ActiveRun != RunKind.None) ExecuteRun();
@@ -137,10 +141,15 @@ internal sealed partial class Engine
             _state.PassStartSnapshot = snapshot;
             _state.HasPassStartSnapshot = true;
             _state.IgnoreGameLogForPass = false;
+            // A scheduled (daily) pass becomes a full scan when 7 or more days have passed since the last one
+            // (America/Chicago dates), or right after the baseline upgrade.
+            _state.FullScanActive = kind == RunKind.Scheduled
+                && (_state.RunFullScanNow || SavingsMath.FullScanDue(_state.LastFullScanDate, SavingsMath.ChicagoToday(DateTime.UtcNow)));
+            _state.RunFullScanNow = false;
             if (kind == RunKind.Scheduled) _state.LastScheduledRunUtc = DateTime.UtcNow;
             _state.Save();
         }
-        Log.Write($"{kind} run started" + (keys != null ? $" ({keys.Count} queued game(s))" : "") + ".");
+        Log.Write($"{kind} run started" + (keys != null ? $" ({keys.Count} queued game(s))" : "") + (_state.FullScanActive ? " as a FULL SCAN (every file of every game; game-log shortcuts ignored; saved space re-measured)" : "") + ".");
         Log.Write($"Pass snapshot: {snapshot.Count} game(s).");
     }
 
@@ -199,6 +208,7 @@ internal sealed partial class Engine
         var units = LibraryDiscovery.BuildUnits(libs);
         LibraryDiscovery.ApplyExclusionCounts(libs, units, settings);
         PruneExclusions(libs, settings);
+        PruneSavings(libs, units, settings);
         _monitor.SetGameRoots(libs.Select(l => l.WalkRoot));
         foreach (var l in libs.Where(l => l.Supported)) _monitor.WatchDrive(l.VolumeRoot);
         lock (_lock)
@@ -255,7 +265,7 @@ internal sealed partial class Engine
 
             // Triggered runs walk every queued game, even if the buildid in the game log already matches
             // (a verify/repair can rewrite files uncompressed without changing buildid).
-            if (kind == RunKind.Scheduled && !_state.IgnoreGameLogForPass && !resuming && IsUnitCompleteVerified(u))
+            if (kind == RunKind.Scheduled && !_state.IgnoreGameLogForPass && !_state.FullScanActive && !resuming && IsUnitCompleteVerified(u))
                 continue;
 
             lock (_lock)
@@ -280,16 +290,36 @@ internal sealed partial class Engine
             if (LibraryDiscovery.IsUnitExcluded(Settings, u))
             {
                 // Walked only to apply the excluded-file guard; never record as compression-complete.
+                if (!_state.IsDecompressPending(u.Key)) SetGameSavings(u.Key, null);
                 continue;
             }
+            // Re-measure the whole game from the real sizes (logical minus size on disk, real WOF query), so a Steam
+            // update that replaced compressed files, or any earlier miscount, is corrected for this game.
+            if (!MeasureUnit(u, out var measured))
+            {
+                lock (_lock) _state.Save();
+                return;
+            }
+            SetGameSavings(u.Key, measured);
+            Log.Write($"{u.DisplayName}: {measured.Files:N0} file(s) compressed, {Fmt.Bytes(measured.SavedBytes)} saved (measured).");
             if (result == UnitResult.Completed) MarkUnitComplete(u);
             else Log.Write($"{u.DisplayName}: some files were in use; will retry next pass.");
         }
+
+        // Games the pass skipped (already complete in the game log) but that have no figure yet.
+        MeasureMissingSavings(units);
+        if (ShouldAbort) return;
 
         ScanAfterPass();
 
         lock (_lock)
         {
+            if (_state.FullScanActive)
+            {
+                _state.LastFullScanDate = SavingsMath.FormatDate(SavingsMath.ChicagoToday(DateTime.UtcNow));
+                _state.FullScanActive = false;
+                Log.Write($"Full scan finished; next one is due {SavingsMath.FormatDate(SavingsMath.NextFullScanDate(_state.LastFullScanDate))} or later (America/Chicago).");
+            }
             Log.Write($"{kind} run finished: {_state.RunFilesProcessed} files checked, {_state.RunFilesCompressed} compressed, {Fmt.Bytes(_state.RunBytesSaved)} saved.");
             _state.ActiveRun = RunKind.None;
             _state.CurrentUnitKey = null;
@@ -365,7 +395,7 @@ internal sealed partial class Engine
             if (!_gameLog.Folders.TryGetValue(u.Key, out var e)) return false;
             completed = e.CompletedUtc;
         }
-        return RunState.CountsForDisplay(_state.IgnoreGameLogForPass, _state.RunStartedUtc, completed);
+        return RunState.CountsForDisplay(_state.IgnoreGameLogForPass || _state.FullScanActive, _state.RunStartedUtc, completed);
     }
 
     private bool IsUnitCompleteVerified(WorkUnit u)
