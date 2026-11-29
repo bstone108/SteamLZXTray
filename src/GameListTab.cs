@@ -7,18 +7,17 @@ namespace SteamLZXTray;
 /// "Exclusion list" tab: installed Steam games and custom folders, with instant-apply checkboxes.
 /// A fixed bottom strip (outside the scrolling list) holds the note and Add folder.
 /// Pending rows are red; Complete (decompressed) rows are green; unchecked rows stay the default look.
-/// The list is an owner-drawn ListBox that draws its own checkbox: a CheckedListBox paints its own rows and ignores
-/// custom row colours, and it toggles on a click anywhere in the row. Only a click on the checkbox toggles here.
+/// The list is an owner-drawn ListBox with no selection that draws its own checkbox: a CheckedListBox paints its own
+/// rows and ignores custom row colours, and it toggles on a click anywhere in the row. Nothing is selectable or
+/// highlighted here; only a click on a checkbox does anything.
 /// </summary>
 internal sealed partial class MainForm
 {
     private ListBox _lstGames = null!;
 
     private static readonly Color PendingBack = Color.FromArgb(255, 228, 228);
-    private static readonly Color PendingBackSelected = Color.FromArgb(255, 200, 200);
     private static readonly Color PendingFore = Color.FromArgb(176, 0, 0);
     private static readonly Color CompleteBack = Color.FromArgb(220, 240, 220);
-    private static readonly Color CompleteBackSelected = Color.FromArgb(190, 225, 190);
     private static readonly Color CompleteFore = Color.FromArgb(0, 110, 40);
 
     private TabPage BuildGameListTab()
@@ -32,11 +31,11 @@ internal sealed partial class MainForm
             HorizontalScrollbar = true,
             Margin = new Padding(0, 0, 0, 6),
             DrawMode = DrawMode.OwnerDrawFixed,
+            SelectionMode = SelectionMode.None,   // never highlight a row; only the checkboxes are interactive
         };
         _lstGames.ItemHeight = Math.Max(_lstGames.Font.Height + 4, 18);
         _lstGames.DrawItem += GameListDrawItem;
         _lstGames.MouseDown += GameListMouseDown;
-        _lstGames.KeyDown += GameListKeyDown;
 
         var note = new Label
         {
@@ -94,7 +93,7 @@ internal sealed partial class MainForm
         return CheckBoxRenderer.GetGlyphSize(g, CheckBoxState.CheckedNormal);
     }
 
-    /// <summary>Only a click on the checkbox itself toggles a row (clicking elsewhere just selects it).</summary>
+    /// <summary>Only a click on the checkbox itself toggles a row; clicking anywhere else does nothing.</summary>
     private void GameListMouseDown(object? sender, MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
@@ -102,14 +101,6 @@ internal sealed partial class MainForm
         if (index < 0 || index >= _lstGames.Items.Count) return;
         if (GameListRows.IsOnCheckbox(e.Location, _lstGames.GetItemRectangle(index), GameListGlyphSize()))
             ToggleGameListItem(index);
-    }
-
-    /// <summary>Space toggles the selected row, as a checkbox list does.</summary>
-    private void GameListKeyDown(object? sender, KeyEventArgs e)
-    {
-        if (e.KeyCode != Keys.Space || _lstGames.SelectedIndex < 0) return;
-        ToggleGameListItem(_lstGames.SelectedIndex);
-        e.Handled = true;
     }
 
     private void ToggleGameListItem(int index)
@@ -129,23 +120,13 @@ internal sealed partial class MainForm
         if (e.Index < 0 || e.Index >= _lstGames.Items.Count) return;
         var item = _lstGames.Items[e.Index] as ExcludableItem;
         bool isChecked = item?.Excluded ?? false;
-        bool selected = (e.State & DrawItemState.Selected) != 0;
 
         Color back, fore;
         switch (GameListRows.Classify(isChecked, item?.Pending ?? false, item?.Complete ?? false))
         {
-            case GameRowKind.Complete:
-                back = selected ? CompleteBackSelected : CompleteBack;
-                fore = CompleteFore;
-                break;
-            case GameRowKind.Pending:
-                back = selected ? PendingBackSelected : PendingBack;
-                fore = PendingFore;
-                break;
-            default:
-                back = selected ? SystemColors.Highlight : _lstGames.BackColor;
-                fore = selected ? SystemColors.HighlightText : _lstGames.ForeColor;
-                break;
+            case GameRowKind.Complete: back = CompleteBack; fore = CompleteFore; break;
+            case GameRowKind.Pending: back = PendingBack; fore = PendingFore; break;
+            default: back = _lstGames.BackColor; fore = _lstGames.ForeColor; break;
         }
 
         using (var brush = new SolidBrush(back))
@@ -161,9 +142,6 @@ internal sealed partial class MainForm
         string text = _lstGames.GetItemText(_lstGames.Items[e.Index]) ?? "";
         TextRenderer.DrawText(e.Graphics, text, e.Font ?? _lstGames.Font, textRect, fore,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-
-        if ((e.State & DrawItemState.Focus) != 0 && (e.State & DrawItemState.NoFocusRect) == 0)
-            ControlPaint.DrawFocusRectangle(e.Graphics, e.Bounds);
     }
 
     private void RefreshGameList()
@@ -172,7 +150,7 @@ internal sealed partial class MainForm
         var items = _engine.GetGameListItems();
 
         // Checking a box triggers a library refresh, which used to Clear+re-add and jump to the top.
-        // If the items are the same, only update the check marks and Pending/Complete colours in place.
+        // If the items are the same, only update the check marks and row colours in place.
         if (GameListItemsMatch(items))
         {
             bool changed = false;
@@ -192,9 +170,7 @@ internal sealed partial class MainForm
         }
 
         int top = _lstGames.TopIndex;
-        int selected = _lstGames.SelectedIndex;
         string? topKey = GameListKeyAt(top);
-        string? selectedKey = GameListKeyAt(selected);
 
         _lstGames.BeginUpdate();
         _lstGames.Items.Clear();
@@ -203,9 +179,6 @@ internal sealed partial class MainForm
         _lstGames.EndUpdate();
 
         if (_lstGames.Items.Count == 0) return;
-        int newSelected = IndexOfGameListKey(selectedKey);
-        _lstGames.SelectedIndex = newSelected >= 0 ? newSelected
-            : Math.Clamp(selected, -1, _lstGames.Items.Count - 1);
         int newTop = IndexOfGameListKey(topKey);
         _lstGames.TopIndex = Math.Clamp(newTop >= 0 ? newTop : top, 0, _lstGames.Items.Count - 1);
     }
