@@ -31,7 +31,7 @@ internal sealed partial class Engine
     /// <summary>
     /// Apply an Exclusion list checkbox immediately. Checking only adds the Pending flag; the decompress
     /// tracker does the rest. Unchecking only clears that game's Pending and Complete flags (and its game-log
-    /// completion so normal passes and the watcher pick it up). It does not queue a recompress.
+    /// completion) and immediately queues the game for normal compression (persisted, normal priority, idle limits).
     /// </summary>
     public void SetGameExcluded(string key, bool excluded)
     {
@@ -52,7 +52,8 @@ internal sealed partial class Engine
             else
             {
                 _settings.ExcludedGames.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
-                _state.ClearDecompressFlags(key);
+                _state.UncheckAndQueueCompress(key);
+                _state.GameSavings.Remove(key);
                 if (_gameLog.Remove(key)) _gameLog.Save();
                 if (_state.PendingGameListActions.Count == 0) _state.DecompressStuck = false;
             }
@@ -63,7 +64,7 @@ internal sealed partial class Engine
         if (excluded)
             Log.Write($"Exclusion list: {label} checked; Pending decompress (takes priority over compression, not idle-gated).");
         else
-            Log.Write($"Exclusion list: {label} unchecked; Pending and Complete flags cleared (normal passes will pick it up).");
+            Log.Write($"Exclusion list: {label} unchecked; Pending and Complete flags cleared and queued for normal compression (normal priority, idle limits; a pass starts for it now if none is running).");
         ThreadPool.QueueUserWorkItem(_ => RefreshLibraries());
         _wake.Set();
     }

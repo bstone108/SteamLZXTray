@@ -19,7 +19,7 @@ internal sealed class RunState
     public List<string> PendingTriggerKeys { get; set; } = new();
     /// <summary>
     /// Exclusion list Pending flags: checked games waiting for (or mid) decompression.
-    /// Checking only adds a Pending (Decompress) entry. Unchecking clears it; it does not queue a recompress.
+    /// Checking only adds a Pending (Decompress) entry. Unchecking clears it and queues the game for normal compression (PendingTriggerKeys).
     /// Survives restarts.
     /// </summary>
     public List<PendingGameListItem> PendingGameListActions { get; set; } = new();
@@ -219,11 +219,25 @@ internal sealed class RunState
             CompletedDecompressKeys.Add(key);
     }
 
-    /// <summary>Unchecking: clear that game's Pending and Complete flags only (no recompress queue).</summary>
+    /// <summary>Clear that game's Pending and Complete flags (no queueing).</summary>
     internal void ClearDecompressFlags(string key)
     {
         RemoveGameListAction(key);
         CompletedDecompressKeys.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Unchecking: clear that game's Pending and Complete flags AND queue it for normal compression. The queue is the
+    /// persisted trigger queue (the same one Steam updates use): the next triggered pass walks every file of the game
+    /// at normal priority under the usual idle limits, ignoring the game log. FIFO behind anything already queued;
+    /// a game already queued is not added twice. Returns true if the game was added.
+    /// </summary>
+    internal bool UncheckAndQueueCompress(string key)
+    {
+        ClearDecompressFlags(key);
+        if (PendingTriggerKeys.Any(k => k.Equals(key, StringComparison.OrdinalIgnoreCase))) return false;
+        PendingTriggerKeys.Add(key);
+        return true;
     }
 }
 

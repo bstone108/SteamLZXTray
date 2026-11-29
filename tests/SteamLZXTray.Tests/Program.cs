@@ -30,6 +30,7 @@ var tests = new (string Name, Action Body)[]
     ("Baseline migration resets old counters/flags, keeps checked set and preferences, asks for a full scan, once", BaselineMigration),
     ("Load with pre-checked items: Pending (red), FIFO at the front, preempts; Complete stays green", PreCheckedAtLoad),
     ("Pre-checked item from a .07-era state.json (no Pending/Complete fields) becomes Pending", LegacyCheckedBecomesPending),
+    ("Unchecking clears flags and queues normal compression: persisted, FIFO, no duplicates, not a decompress", UncheckQueuesCompress),
     ("WOF backing parse: LZX vs other algorithm/provider (bytes captured from Windows)", WofBackingParse),
     ("Saved bytes come from real allocation before/after, never phantom", WofSavedBytes),
 };
@@ -590,4 +591,32 @@ static void LegacyCheckedBecomesPending()
     Check(s9.ApplyBaselineMigration(new[] { "c:\\program files (x86)\\steam|17710" }), "pre-baseline file migrates");
     Check(s9.IsDecompressPending("c:\\program files (x86)\\steam|17710") && !s9.IsDecompressComplete("c:\\program files (x86)\\steam|17710"),
         "migration turns a false Complete back into Pending");
+}
+
+static void UncheckQueuesCompress()
+{
+    string nd = "c:\\program files (x86)\\steam|17710";
+    var s = new RunState();
+    s.PendingTriggerKeys.Add("L|7");                  // an earlier Steam-update trigger
+    s.SetPendingDecompress(nd);
+    s.SetDecompressComplete(nd);
+    Check(s.UncheckAndQueueCompress(nd.ToUpperInvariant()), "uncheck adds the game to the compression queue");
+    Check(!s.IsDecompressPending(nd) && !s.IsDecompressComplete(nd), "Pending and Complete cleared");
+    Check(s.GameListKeys(GameListAction.Decompress).Count == 0, "no decompress work is left, so nothing is boosted or preempted");
+    Check(s.PendingTriggerKeys.Count == 2 && s.PendingTriggerKeys[0] == "L|7" && s.PendingTriggerKeys[1].Equals(nd, StringComparison.OrdinalIgnoreCase),
+        "FIFO: joins behind earlier queued games");
+    Check(!s.UncheckAndQueueCompress(nd) && s.PendingTriggerKeys.Count == 2, "unchecking again does not queue it twice");
+
+    // Persisted across restarts.
+    string path = Path.Combine(Path.GetTempPath(), "lzxtest-" + Guid.NewGuid().ToString("N") + ".json");
+    try
+    {
+        AtomicJson.Save(path, s);
+        var back = RunState.Normalize(AtomicJson.Load(path, () => new RunState()));
+        Check(back.PendingTriggerKeys.Count == 2 && back.PendingTriggerKeys.Any(k => k.Equals(nd, StringComparison.OrdinalIgnoreCase)), "queue survives a restart");
+        // A re-check afterwards decompresses again; the later uncheck re-queues.
+        back.SetPendingDecompress(nd);
+        Check(back.IsDecompressPending(nd), "re-check is Pending again");
+    }
+    finally { foreach (var f in new[] { path, path + ".bak", path + ".tmp" }) File.Delete(f); }
 }
