@@ -73,7 +73,7 @@ internal static class InstructionsTab
         {
             "Steam updates and \"Verify integrity of game files\" write files back uncompressed. The next pass compresses them again.",
             "If a game's anti-cheat objects to compressed files, check it on the Exclusion list tab so it is skipped and decompressed.",
-            "If decompression cannot unpack a game that should still be compressed, the window title reads: Decompress stuck, reboot may fix.",
+            "If a game's files report compression but none can be unpacked, the window title reads: Decompress stuck, reboot may fix.",
             "Created, accessed, and modified file dates are written back after a file is compressed or decompressed.",
             "When you install or update, the new exe asks the running app to save and exit, then waits up to 10 minutes for it to finish the current file (it logs every 10 seconds). If the installed copy is still running after 15 seconds, that copy is killed; the wait continues for the rest of the 10 minutes in case Windows is still finishing a large file. If it is still running after 10 minutes, setup tries to copy the new exe anyway.",
             "Your data (settings, progress, logs) is kept in %LOCALAPPDATA%\\SteamLZXTray. The program is in %LOCALAPPDATA%\\Programs\\SteamLZXTray.",

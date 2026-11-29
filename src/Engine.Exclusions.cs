@@ -224,28 +224,19 @@ internal sealed partial class Engine
         if (failed > 0)
         {
             Log.Write($"{u.DisplayName}: decompressed {removed} file(s); {failed} failed, will retry.");
+            if (removed == 0)
+            {
+                // Files report WOF but none could be unpacked.
+                lock (_lock) { _state.DecompressStuck = true; _state.Save(); }
+                Log.Write($"{u.DisplayName}: decompress stuck, reboot may fix.");
+            }
             return false;
         }
 
         int purged = _skip.RemoveUnder(u.Root);
         if (purged > 0)
             Log.Write($"Purged {purged} skip-list entries for {u.DisplayName}.");
-
-        if (removed == 0 && IsUnitLogged(u))
-        {
-            lock (_lock)
-            {
-                _state.DecompressStuck = true;
-                _state.Save();
-            }
-            Log.Write($"{u.DisplayName}: decompressed 0 file(s). Decompress stuck, reboot may fix.");
-            return false; // keep Pending so a reboot can retry
-        }
-
-        if (removed > 0)
-        {
-            lock (_lock) _state.DecompressStuck = false;
-        }
+        lock (_lock) _state.DecompressStuck = false;
         Log.Write($"{u.DisplayName}: decompressed {removed} file(s).");
         return true;
     }
@@ -278,12 +269,13 @@ internal sealed partial class Engine
             if (!WaitUnlessPaused()) return false;
             if (!StillQueued(u.Key, GameListAction.Decompress)) return true;
             lock (_lock) _curFile = childRel;
+            // DecompressWof asks the WOF filter first (the listing hides the tag), and verifies afterwards.
             var r = FileOps.DecompressWof(childFull, out string detail);
-            _monitor.AddAttributedIo(e.Size);
             switch (r)
             {
                 case DecompressResult.Removed:
                     removed++;
+                    _monitor.AddAttributedIo(e.Size);
                     break;
                 case DecompressResult.NotCompressed:
                 case DecompressResult.Gone:

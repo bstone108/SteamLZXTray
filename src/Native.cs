@@ -20,11 +20,15 @@ internal static class Native
     public const int ERROR_DISK_FULL = 112;
     public const int ERROR_USER_MAPPED_FILE = 1224;
     public const int ERROR_COMPRESSION_NOT_BENEFICIAL = 344;
+    /// <summary>FSCTL_GET_EXTERNAL_BACKING (and DELETE) on a file that is not WOF-backed.</summary>
+    public const int ERROR_OBJECT_NOT_EXTERNALLY_BACKED = 342;
 
     // ---- File access / attributes ----
     public const uint GENERIC_READ = 0x80000000;
     public const uint GENERIC_WRITE = 0x40000000;
     public const uint FILE_WRITE_ATTRIBUTES = 0x0100;
+    public const uint FILE_READ_ATTRIBUTES = 0x0080;
+    public const uint FILE_SHARE_READ_WRITE_DELETE = 7;
     public const uint FILE_SHARE_NONE = 0;
     public const uint OPEN_EXISTING = 3;
     public const uint FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
@@ -47,6 +51,7 @@ internal static class Native
     // ---- WOF ----
     // CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, fn, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0) = (9<<16)|(fn<<2)
     public const uint FSCTL_SET_EXTERNAL_BACKING = 0x0009030C;    // fn 195
+    public const uint FSCTL_GET_EXTERNAL_BACKING = 0x00090310;    // fn 196
     public const uint FSCTL_DELETE_EXTERNAL_BACKING = 0x00090314; // fn 197
     public const uint WOF_CURRENT_VERSION = 1;
     public const uint WOF_PROVIDER_FILE = 2;
@@ -77,6 +82,12 @@ internal static class Native
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode,
         IntPtr lpInBuffer, int nInBufferSize, IntPtr lpOutBuffer, int nOutBufferSize,
+        out int lpBytesReturned, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode,
+        IntPtr lpInBuffer, int nInBufferSize, byte[] lpOutBuffer, int nOutBufferSize,
         out int lpBytesReturned, IntPtr lpOverlapped);
 
     [DllImport("kernel32.dll", SetLastError = true)]

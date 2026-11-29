@@ -22,6 +22,8 @@ var tests = new (string Name, Action Body)[]
     ("Exclusion prune keeps Steam keys when Steam or the library is unavailable", ExclusionPruneIsConservative),
     ("Exclusion list flags: check is Pending only; uncheck clears Pending and Complete", GameListFlagsCheckUncheck),
     ("Skip list PathIsUnderRoot matches a game folder and not a sibling", SkipListPathIsUnderRoot),
+    ("WOF backing parse: LZX vs other algorithm/provider (bytes captured from Windows)", WofBackingParse),
+    ("Saved bytes come from real allocation before/after, never phantom", WofSavedBytes),
 };
 
 int failed = 0;
@@ -421,4 +423,32 @@ static void SkipListPathIsUnderRoot()
     Check(!SkipList.PathIsUnderRoot(root + " extras\\x", root), "suffix sibling not under root");
     Check(!SkipList.PathIsUnderRoot(@"c:\program files (x86)\steam\steamapps\common\Other Game\file", root), "other game");
     Check(!SkipList.PathIsUnderRoot("", root) && !SkipList.PathIsUnderRoot(root, ""), "empty");
+}
+
+static void WofBackingParse()
+{
+    // Exact 20-byte FSCTL_GET_EXTERNAL_BACKING output captured on Stone-Gamer for an LZX file:
+    // wofVersion=1 provider=2 fpVersion=1 algorithm=1 flags=0
+    var lzx = new byte[512];
+    BitConverter.GetBytes(1u).CopyTo(lzx, 0); BitConverter.GetBytes(2u).CopyTo(lzx, 4);
+    BitConverter.GetBytes(1u).CopyTo(lzx, 8); BitConverter.GetBytes(1u).CopyTo(lzx, 12);
+    Check(WofInfo.ParseBacking(lzx, 20) == WofState.BackedLzx, "file provider + LZX");
+    var x4k = (byte[])lzx.Clone(); BitConverter.GetBytes(0u).CopyTo(x4k, 12);
+    Check(WofInfo.ParseBacking(x4k, 20) == WofState.BackedOther, "XPRESS4K is backed but not LZX");
+    var wim = (byte[])lzx.Clone(); BitConverter.GetBytes(1u).CopyTo(wim, 4);
+    Check(WofInfo.ParseBacking(wim, 20) == WofState.BackedOther, "WIM provider is backed but not LZX");
+    Check(WofInfo.ParseBacking(lzx, 8) == WofState.BackedOther, "short output: still backed (call succeeded)");
+    Check(WofInfo.ParseBacking(null, 0) == WofState.BackedOther, "null buffer");
+    Check(WofInfo.IsBacked(WofState.BackedLzx) && WofInfo.IsBacked(WofState.BackedOther), "backed states");
+    Check(!WofInfo.IsBacked(WofState.NotBacked) && !WofInfo.IsBacked(WofState.Unknown), "not-backed and unknown are not backed");
+}
+
+static void WofSavedBytes()
+{
+    // Captured: 43,762,540-byte file, plain allocation 43,762,540, after LZX 20,414,464.
+    Check(WofInfo.SavedBytes(43762540, 20414464) == 23348076, "real saving");
+    // Re-SET on an already compressed file: allocation before == after -> nothing saved (was counted as size - after).
+    Check(WofInfo.SavedBytes(20414464, 20414464) == 0, "already compressed saves nothing");
+    Check(WofInfo.SavedBytes(100, 200) == 0, "never negative");
+    Check(WofInfo.SavedBytes(100, -1) == 0, "failed size query saves nothing");
 }

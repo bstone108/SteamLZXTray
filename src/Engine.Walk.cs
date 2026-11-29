@@ -12,6 +12,8 @@ internal sealed partial class Engine
         public long MinSize;
         public List<(string Full, string Rel, long Size)> InUse = new();
         public bool Aborted;
+        /// <summary>Per-game tallies for the log: files seen, compressed now (verified), already WOF, skipped, unverified.</summary>
+        public int Seen, CompressedNow, AlreadyCompressed, SkippedOther, Unverified;
     }
 
     private UnitResult WalkUnit(WorkUnit u, string? resumeRel)
@@ -21,6 +23,8 @@ internal sealed partial class Engine
         if (ShouldPreemptCompression) return UnitResult.Aborted;
         WalkDir(ctx, u.Root, "", resume, 0);
         if (ctx.Aborted) return UnitResult.Aborted;
+        Log.Write($"{u.DisplayName}: {ctx.Seen:N0} files checked, {ctx.CompressedNow:N0} compressed now, {ctx.AlreadyCompressed:N0} already WOF-compressed (skipped), {ctx.SkippedOther:N0} skipped (small/skip list/special)"
+                  + (ctx.Unverified > 0 ? $", {ctx.Unverified:N0} not verified" : "") + ".");
         if (LibraryDiscovery.IsUnitExcluded(Settings, u))
             return UnitResult.Incomplete; // guard applied; do not treat as compression-complete
 
@@ -46,8 +50,10 @@ internal sealed partial class Engine
                     continue;
                 }
                 var r = FileOps.CompressLzx(full, size, out long saved, out _);
-                _monitor.AddAttributedIo(size + Math.Max(0, size - saved));
-                if (r == CompressResult.Compressed) AddSaved(saved);
+                if (r is CompressResult.Compressed or CompressResult.NotBeneficial)
+                    _monitor.AddAttributedIo(size + Math.Max(0, size - saved));
+                if (r == CompressResult.Compressed) { AddSaved(saved); ctx.CompressedNow++; }
+                else if (r == CompressResult.AlreadyCompressed) ctx.AlreadyCompressed++;
                 else if (r is CompressResult.InUse or CompressResult.Retryable) allDone = false;
                 else if (r is CompressResult.NotBeneficial or CompressResult.Failed)
                     TrySkipList(full, rel, r.ToString());
@@ -126,7 +132,7 @@ internal sealed partial class Engine
             try
             {
                 var r = FileOps.DecompressWof(full, out string detail);
-                _monitor.AddAttributedIo(e.Size);
+                if (r == DecompressResult.Removed) _monitor.AddAttributedIo(e.Size);
                 if (r is DecompressResult.InUse or DecompressResult.Retryable)
                     ctx.InUse.Add((full, rel, e.Size));
                 else if (r is DecompressResult.Failed)
@@ -153,7 +159,6 @@ internal sealed partial class Engine
             try
             {
                 var r = FileOps.DecompressWof(full, out string detail);
-                _monitor.AddAttributedIo(0);
                 if (r is DecompressResult.Failed)
                     Log.Write($"Decompress failed: {rel} ({detail})");
             }
@@ -161,17 +166,6 @@ internal sealed partial class Engine
         }
         Advance(rel, false);
         return true;
-    }
-
-    private static bool FileIsWofCompressed(string path)
-    {
-        string? dir = Path.GetDirectoryName(path);
-        if (string.IsNullOrEmpty(dir)) return false;
-        string name = Path.GetFileName(path);
-        foreach (var e in FileOps.List(dir, out _))
-            if (e.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-                return FileOps.IsWofCompressed(e);
-        return false;
     }
 
     private bool ProcessFile(WalkCtx ctx, string full, string rel, in FileEntry e)
@@ -183,13 +177,30 @@ internal sealed partial class Engine
         if (LibraryDiscovery.IsUnitExcluded(Settings, ctx.Unit))
             return ProcessExcludedFile(ctx, full, rel, e);
         lock (_lock) { _curFile = rel; _state.RunFilesProcessed++; }
+        ctx.Seen++;
 
         const uint skipAttrs = Native.FILE_ATTRIBUTE_COMPRESSED | Native.FILE_ATTRIBUTE_ENCRYPTED | Native.FILE_ATTRIBUTE_OFFLINE
             | Native.FILE_ATTRIBUTE_RECALL_ON_OPEN | Native.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | Native.FILE_ATTRIBUTE_SPARSE_FILE;
 
-        if (e.Size < ctx.MinSize || FileOps.IsWofCompressed(e) || e.IsReparse || (e.Attributes & skipAttrs) != 0
+        if (FileOps.IsWofCompressed(e))
+        {
+            // Listing fast path (the tag is normally hidden by the WOF filter, so most files take the real query below).
+            ctx.AlreadyCompressed++;
+            Advance(rel, false);
+            return true;
+        }
+        if (e.Size < ctx.MinSize || e.IsReparse || (e.Attributes & skipAttrs) != 0
             || _skip.ShouldSkip(full, e.Size, e.MtimeTicks))
         {
+            ctx.SkippedOther++;
+            Advance(rel, false);
+            return true;
+        }
+
+        // Real per-file WOF query (FSCTL_GET_EXTERNAL_BACKING): already-compressed files are skipped without a SET.
+        if (WofInfo.IsBacked(FileOps.QueryWof(full, out _)))
+        {
+            ctx.AlreadyCompressed++;
             Advance(rel, false);
             return true;
         }
@@ -198,11 +209,20 @@ internal sealed partial class Engine
         if (LibraryDiscovery.IsUnitExcluded(Settings, ctx.Unit))
             return ProcessExcludedFile(ctx, full, rel, e);
         var r = FileOps.CompressLzx(full, e.Size, out long saved, out string detail);
-        _monitor.AddAttributedIo(e.Size + Math.Max(0, e.Size - saved));
+        if (r is CompressResult.Compressed or CompressResult.NotBeneficial)
+            _monitor.AddAttributedIo(e.Size + Math.Max(0, e.Size - saved));
         switch (r)
         {
             case CompressResult.Compressed:
                 AddSaved(saved);
+                ctx.CompressedNow++;
+                break;
+            case CompressResult.AlreadyCompressed:
+                ctx.AlreadyCompressed++;
+                break;
+            case CompressResult.Unverified:
+                ctx.Unverified++;
+                Log.Write($"Not counted as compressed {rel}: {detail}");
                 break;
             case CompressResult.InUse:
             case CompressResult.Retryable:
@@ -213,6 +233,7 @@ internal sealed partial class Engine
                 return true;
             case CompressResult.NotBeneficial:
             case CompressResult.Failed:
+                ctx.SkippedOther++;
                 _skip.Add(full, e.Size, e.MtimeTicks, r + ": " + detail);
                 if (r == CompressResult.Failed) Log.Write($"Skip-listed {rel}: {detail}");
                 break;
