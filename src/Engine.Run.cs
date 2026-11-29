@@ -145,8 +145,9 @@ internal sealed partial class Engine
             // (America/Chicago dates), or right after the baseline upgrade.
             _state.FullScanActive = kind == RunKind.Scheduled
                 && (_state.RunFullScanNow || SavingsMath.FullScanDue(_state.LastFullScanDate, SavingsMath.ChicagoToday(DateTime.UtcNow)));
-            _state.RunFullScanNow = false;
-            if (kind == RunKind.Scheduled) _state.LastScheduledRunUtc = DateTime.UtcNow;
+            // Only a scheduled pass consumes the "full scan next" request. A queued-game (triggered) pass used to clear it,
+            // silently dropping the post-upgrade full scan.
+            if (kind == RunKind.Scheduled) { _state.RunFullScanNow = false; _state.LastScheduledRunUtc = DateTime.UtcNow; }
             _state.Save();
         }
         Log.Write($"{kind} run started" + (keys != null ? $" ({keys.Count} queued game(s))" : "") + (_state.FullScanActive ? " as a FULL SCAN (every file of every game; game-log shortcuts ignored; saved space re-measured)" : "") + ".");

@@ -13,13 +13,14 @@ internal sealed class TrayContext : ApplicationContext
     private readonly System.Windows.Forms.Timer _anim = new() { Interval = 80 };
     private readonly ToolStripMenuItem _miPause;
     private readonly RegisteredWaitHandle _showWait;
+    private readonly RegisteredWaitHandle _updateWait;
     private readonly RegisteredWaitHandle _exitWait;
     private bool _exiting;
     private int _frame;
     private Icon? _currentIcon;
     private string _lastTip = "";
 
-    public TrayContext(AppSettings settings, EventWaitHandle showEvent, EventWaitHandle exitEvent, string? postInstall)
+    public TrayContext(AppSettings settings, EventWaitHandle showEvent, EventWaitHandle updateEvent, EventWaitHandle exitEvent, string? postInstall, bool updateNow)
     {
         _engine = new Engine(settings);
         _updater = new Updater(() => _engine.Settings);
@@ -43,6 +44,9 @@ internal sealed class TrayContext : ApplicationContext
             try { _form.BeginInvoke(new Action(ShowWindow)); } catch { }
         }, null, Timeout.Infinite, false);
 
+        // "SteamLZXTray.exe --update" run while we are already running: update right now.
+        _updateWait = ThreadPool.RegisterWaitForSingleObject(updateEvent, (_, _) => UpdateNow(), null, Timeout.Infinite, false);
+
         // Installer/updater asks us to save state and exit so it can replace the exe.
         _exitWait = ThreadPool.RegisterWaitForSingleObject(exitEvent, (_, _) =>
         {
@@ -61,6 +65,8 @@ internal sealed class TrayContext : ApplicationContext
             try { _form.BeginInvoke(new Action(() => _tray.ShowBalloonTip(6000, "Steam LZX Tray", $"Update {tag} is available. Open Settings to install it.", ToolTipIcon.Info))); } catch { }
         };
 
+        if (updateNow) UpdateNow();
+
         if (postInstall != null)
         {
             bool updated = postInstall.Equals("update", StringComparison.OrdinalIgnoreCase);
@@ -68,6 +74,17 @@ internal sealed class TrayContext : ApplicationContext
             Log.Write("Post-install: " + msg);
             _tray.ShowBalloonTip(6000, "Steam LZX Tray", msg, ToolTipIcon.Info);
         }
+    }
+
+    /// <summary>--update: check, download, verify and install the latest release immediately, with no timer and no waiting for the window to close.</summary>
+    private void UpdateNow()
+    {
+        Log.Write("--update: checking for the latest release now.");
+        _ = Task.Run(async () =>
+        {
+            try { await _updater.CheckAsync(forceInstall: true); }
+            catch (Exception ex) { Log.Write("--update failed: " + ex.Message); }
+        });
     }
 
     private void OnSessionEnding(object? sender, SessionEndingEventArgs e) => _engine.SaveNow();
@@ -127,6 +144,7 @@ internal sealed class TrayContext : ApplicationContext
         {
             SystemEvents.SessionEnding -= OnSessionEnding;
             _showWait.Unregister(null);
+            _updateWait.Unregister(null);
             _exitWait.Unregister(null);
             _updater.Dispose();
             _anim.Dispose();

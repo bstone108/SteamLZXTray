@@ -4,6 +4,7 @@ internal static class Program
 {
     private const string MutexName = @"Local\SteamLZXTray.SingleInstance.v1";
     private const string ShowEventName = @"Local\SteamLZXTray.ShowWindow.v1";
+    private const string UpdateEventName = @"Local\SteamLZXTray.UpdateNow.v1";
 
     [STAThread]
     private static int Main(string[] args)
@@ -14,9 +15,14 @@ internal static class Program
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write("Fatal: " + e.ExceptionObject);
         ApplicationConfiguration.Initialize();
 
-        // Anything not launched from the canonical install path is an installer/updater only.
+        // Anything not launched from the canonical install path is an installer/updater only
+        // (there, --update means a silent install of this exe).
+        bool updateFlag = args.Any(a => a.Equals("--update", StringComparison.OrdinalIgnoreCase));
         if (!Installer.IsRunningFromInstallPath)
-            return Installer.RunInstall(silent: args.Any(a => a.Equals("--update", StringComparison.OrdinalIgnoreCase)));
+            return Installer.RunInstall(silent: updateFlag);
+        // From the install path, --update means: check GitHub now (no startup timer), download, verify and install the
+        // latest release through the normal safe handoff (state saved, running instance asked to exit).
+        bool updateNow = updateFlag;
 
         string? postInstall = args.FirstOrDefault(a => a.StartsWith(Installer.PostInstallArg, StringComparison.OrdinalIgnoreCase))
             ?.Substring(Installer.PostInstallArg.Length);
@@ -29,13 +35,15 @@ internal static class Program
         catch (AbandonedMutexException) { owned = true; } // previous instance was killed / lost power
         if (!owned)
         {
-            try { using var ev = EventWaitHandle.OpenExisting(ShowEventName); ev.Set(); } catch { }
+            // Another instance is running: ask it to update now (--update) or to show its window.
+            try { using var ev = EventWaitHandle.OpenExisting(updateNow ? UpdateEventName : ShowEventName); ev.Set(); } catch { }
             return 0;
         }
 
         try
         {
             using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+            using var updateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, UpdateEventName);
             using var exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Installer.ExitEventName);
             Log.Write($"=== Steam LZX Tray {AppInfo.Version} starting from {Installer.CurrentExe} (args: {string.Join(' ', args)}) ===");
 
@@ -45,7 +53,7 @@ internal static class Program
             if (freshInstall) settings.Save();
             Integration.ApplyShortcutSetting(settings.StartMenuShortcut);
 
-            using var ctx = new TrayContext(settings, showEvent, exitEvent, postInstall);
+            using var ctx = new TrayContext(settings, showEvent, updateEvent, exitEvent, postInstall, updateNow);
             Application.Run(ctx);
             Log.Write("=== exiting ===");
         }

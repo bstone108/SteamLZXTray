@@ -99,10 +99,10 @@ internal sealed partial class MainForm : Form
             _btnCheckUpdate.Enabled = false;
             try
             {
-                var tag = await Updater.CheckAsync(manual: true, forceInstall: false);
+                var tag = await Updater.CheckAsync(forceInstall: false);
                 if (tag != null && !_engine.Settings.AutoInstallUpdates &&
                     MessageBox.Show(this, $"Version {tag} is available. Install it now?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
-                    await Updater.CheckAsync(manual: true, forceInstall: true);
+                    await Updater.CheckAsync(forceInstall: true);
             }
             finally { _btnCheckUpdate.Enabled = true; RefreshStatus(); }
         };

@@ -48,7 +48,7 @@ internal sealed class Updater : IDisposable
     {
         _settings = settings;
         NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
-        _timer = new System.Threading.Timer(_ => _ = CheckAsync(manual: false, forceInstall: false), null, FirstDelay, Interval);
+        _timer = new System.Threading.Timer(_ => _ = CheckAsync(forceInstall: false), null, FirstDelay, Interval);
     }
 
     /// <summary>True while the main window is visible. Closing it applies a staged auto-update.</summary>
@@ -117,7 +117,7 @@ internal sealed class Updater : IDisposable
 
         if (token.IsCancellationRequested) return;
         Log.Write("Update check: network has been up for 2 minutes; retrying.");
-        await CheckAsync(manual: false, forceInstall: false);
+        await CheckAsync(forceInstall: false);
     }
 
     /// <summary>Any HTTP response from api.github.com means the network path works.</summary>
@@ -159,7 +159,7 @@ internal sealed class Updater : IDisposable
     /// <summary>
     /// Check GitHub. Returns the newer tag if one exists. Installs when auto-install is on or forceInstall.
     /// </summary>
-    public async Task<string?> CheckAsync(bool manual, bool forceInstall)
+    public async Task<string?> CheckAsync(bool forceInstall)
     {
         if (!await _busy.WaitAsync(0)) return null;
         try
@@ -224,14 +224,14 @@ internal sealed class Updater : IDisposable
         string sums = Path.Combine(dir, "SHA256SUMS.txt");
 
         // Reuse a previously staged, already-verified copy when it still matches SHA256SUMS.
-        if (!TryVerifyStaged(exe, sums, out var actual, out _))
+        if (!TryVerifyStaged(exe, sums, out _, out _))
         {
             Log.Write($"Downloading update {tag} to {dir}");
             SetProgress($"downloading {tag}...");
             await Download(http, sumsUrl, sums);
             await Download(http, exeUrl, exe);
             SetProgress($"verifying {tag}...");
-            if (!TryVerifyStaged(exe, sums, out actual, out var expected))
+            if (!TryVerifyStaged(exe, sums, out var actual, out var expected))
             {
                 try { Directory.Delete(dir, true); } catch (Exception ex) { Log.Write("Could not delete bad download: " + ex.Message); }
                 SetResult($"{tag} download FAILED verification (expected {expected ?? "none"}, got {actual}); deleted, not installed");
