@@ -105,6 +105,9 @@ internal static class Installer
         }
     }
 
+    /// <summary>An old copy that uses no CPU for this long is hung (compression always uses CPU) and is killed.</summary>
+    private static readonly TimeSpan StallLimit = TimeSpan.FromMinutes(15);
+
     private static void StopRunningInstance()
     {
         try
@@ -116,55 +119,43 @@ internal static class Installer
         catch (WaitHandleCannotBeOpenedException) { /* nothing running (or a build without the exit event) */ }
         catch (Exception ex) { Log.Write("Installer: exit signal failed: " + ex.Message); }
 
-        // Handoff wait: 10 minutes total from this point. The running app stops at the next file
-        // boundary; a kernel compression call on a large file can still take a long time to finish,
-        // even after a kill. Log every 10 s so the wait is visible.
+        // Handoff wait, with no deadline: the running copy stops after the current file, and compressing one huge file can
+        // take an hour on a slow PC. (A current build is already paused for the update when it starts us, so it exits in
+        // seconds; an older build stops at its next file boundary.) Only a copy that has used no CPU at all for
+        // StallLimit, i.e. is hung rather than compressing, is killed. Logged every 30 s so the wait is visible.
         var start = DateTime.UtcNow;
-        var deadline = start.AddMinutes(10);
-        var killAfter = start.AddSeconds(15);
-        var nextNote = start.AddSeconds(10);
-        bool killed = false;
-
-        while (DateTime.UtcNow < deadline)
+        var nextNote = start.AddSeconds(30);
+        var lastCpu = new Dictionary<int, (TimeSpan Cpu, DateTime Since)>();
+        while (FindInstances(installedOnly: true) is { Count: > 0 } running)
         {
-            if (CountInstances(installedOnly: true) == 0)
+            var now = DateTime.UtcNow;
+            foreach (var p in running)
             {
-                if (DateTime.UtcNow - start > TimeSpan.FromSeconds(1))
-                    Log.Write($"Installer: old copy exited after {(DateTime.UtcNow - start).TotalSeconds:0} s.");
-                break; // foreign copies (if any) are never waited on or killed
-            }
-
-            if (!killed && DateTime.UtcNow >= killAfter)
-            {
-                foreach (var p in FindInstances(installedOnly: true))
+                using (p)
                 {
+                    TimeSpan cpu;
+                    try { cpu = p.TotalProcessorTime; } catch { continue; } // exiting
+                    if (!lastCpu.TryGetValue(p.Id, out var seen) || cpu != seen.Cpu) { lastCpu[p.Id] = (cpu, now); continue; }
+                    if (now - seen.Since < StallLimit) continue;
                     try
                     {
-                        Log.Write($"Installer: instance pid {p.Id} still running after 15 s; killing it (then waiting out the rest of the 10 min for the current file to finish).");
+                        Log.Write($"Installer: old copy pid {p.Id} has used no CPU for {StallLimit.TotalMinutes:0} min (hung, not compressing); killing it.");
                         p.Kill();
                         p.WaitForExit(5000);
                     }
                     catch (Exception ex) { Log.Write($"Installer: kill failed for pid {p.Id}: {ex.Message}"); }
-                    finally { p.Dispose(); }
+                    lastCpu.Remove(p.Id);
                 }
-                killed = true;
             }
-
-            if (DateTime.UtcNow >= nextNote)
+            if (now >= nextNote)
             {
-                var left = FindInstances(installedOnly: true);
-                string pids = left.Count == 0 ? "none" : string.Join(", ", left.Select(p => p.Id));
-                foreach (var p in left) p.Dispose();
-                Log.Write($"Installer: waiting for old copy (pid {pids}) to finish current file... ({(DateTime.UtcNow - start).TotalSeconds:0} s / 10 min)");
-                nextNote = nextNote.AddSeconds(10);
+                Log.Write($"Installer: waiting for the old copy to finish its current file and exit... ({(now - start).TotalMinutes:0.0} min, no time limit)");
+                nextNote = now.AddSeconds(30);
             }
             Thread.Sleep(250);
         }
-
-        if (FindInstances(installedOnly: true) is { Count: > 0 } stuck)
-        {
-            foreach (var p in stuck) { Log.Write($"Installer: old copy pid {p.Id} still hasn't exited after 10 min; trying to install anyway."); p.Dispose(); }
-        }
+        if (DateTime.UtcNow - start > TimeSpan.FromSeconds(1))
+            Log.Write($"Installer: old copy exited after {(DateTime.UtcNow - start).TotalSeconds:0} s.");
 
         foreach (var p in FindInstances(installedOnly: false))
         {
@@ -187,14 +178,6 @@ internal static class Installer
             else p.Dispose();
         }
         return result;
-    }
-
-    /// <summary>Like <see cref="FindInstances"/> but only counts, disposing every process handle.</summary>
-    private static int CountInstances(bool installedOnly)
-    {
-        var found = FindInstances(installedOnly);
-        foreach (var p in found) p.Dispose();
-        return found.Count;
     }
 
     private static string? SafePath(Process p)

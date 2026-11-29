@@ -20,8 +20,8 @@ internal static class Program
         bool updateFlag = args.Any(a => a.Equals("--update", StringComparison.OrdinalIgnoreCase));
         if (!Installer.IsRunningFromInstallPath)
             return Installer.RunInstall(silent: updateFlag);
-        // From the install path, --update means: check GitHub now (no startup timer), download, verify and install the
-        // latest release through the normal safe handoff (state saved, running instance asked to exit).
+        // From the install path, --update means: check GitHub now (no startup timer), download and verify the latest release,
+        // then hand off without waiting for the window to close: pause after the current file, then start the installer.
         bool updateNow = updateFlag;
 
         string? postInstall = args.FirstOrDefault(a => a.StartsWith(Installer.PostInstallArg, StringComparison.OrdinalIgnoreCase))

@@ -2,8 +2,11 @@ using Microsoft.Win32;
 
 namespace SteamLZXTray;
 
-/// <summary>Tray-only application context. The window is created hidden and shown on icon click.</summary>
-internal sealed class TrayContext : ApplicationContext
+/// <summary>
+/// Tray-only application context. The window is created hidden and shown on icon click.
+/// Also the host of an update handoff (<see cref="IUpdateHost"/>): pausing the engine and locking the window to Status.
+/// </summary>
+internal sealed class TrayContext : ApplicationContext, IUpdateHost
 {
     private readonly NotifyIcon _tray;
     private readonly IconSet _icons = new();
@@ -23,9 +26,14 @@ internal sealed class TrayContext : ApplicationContext
     public TrayContext(AppSettings settings, EventWaitHandle showEvent, EventWaitHandle updateEvent, EventWaitHandle exitEvent, string? postInstall, bool updateNow)
     {
         _engine = new Engine(settings);
-        _updater = new Updater(() => _engine.Settings);
+        _updater = new Updater(this);
         _form = new MainForm(_engine, _icons.Idle) { ExitRequested = ExitApp, Updater = _updater };
         _ = _form.Handle; // create handle (hidden) so BeginInvoke works
+
+        // A staged update whose handoff never finished (killed, reboot): hold the engine before it starts, so no work
+        // resumes on this old version; the handoff runs first and the new version carries on.
+        var unfinished = Updater.FindUnfinishedHandoff();
+        if (unfinished != null) BeginHold(unfinished.Tag);
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open", null, (_, _) => ShowWindow());
@@ -58,8 +66,8 @@ internal sealed class TrayContext : ApplicationContext
         _anim.Tick += (_, _) => Animate();
         _anim.Start();
         _engine.Start();
+        if (unfinished != null) _updater.ResumeHandoff(unfinished);
 
-        _updater.InstallStarting += _ => _engine.SaveNow(); // SaveNow never throws
         _updater.UpdateAvailable += tag =>
         {
             try { _form.BeginInvoke(new Action(() => _tray.ShowBalloonTip(6000, "Steam LZX Tray", $"Update {tag} is available. Open Settings to install it.", ToolTipIcon.Info))); } catch { }
@@ -76,7 +84,10 @@ internal sealed class TrayContext : ApplicationContext
         }
     }
 
-    /// <summary>--update: check, download, verify and install the latest release immediately, with no timer and no waiting for the window to close.</summary>
+    /// <summary>
+    /// --update: check, download and verify the latest release now (no timer) and hand off without waiting for the window
+    /// to close. It still pauses and waits for the current file to finish before the installer is started.
+    /// </summary>
     private void UpdateNow()
     {
         Log.Write("--update: checking for the latest release now.");
@@ -88,6 +99,29 @@ internal sealed class TrayContext : ApplicationContext
     }
 
     private void OnSessionEnding(object? sender, SessionEndingEventArgs e) => _engine.SaveNow();
+
+    // ------------------------------------------------------------------ IUpdateHost
+
+    public bool WindowOpen => _form.IsShown;
+    public bool AutoInstallAllowed => _engine.Settings.AutoInstallUpdates;
+
+    public void BeginHold(string tag)
+    {
+        _engine.HoldForUpdate(tag);
+        _form.SetStatusLock(true);
+    }
+
+    public Task WaitUntilHeldAsync(CancellationToken ct) => _engine.WaitUntilParkedAsync(ct);
+
+    public void EndHold(string reason)
+    {
+        _engine.ReleaseUpdateHold(reason);
+        _form.SetStatusLock(false);
+    }
+
+    public void SaveState() => _engine.SaveNow(); // never throws
+
+    // ------------------------------------------------------------------
 
     private void ShowWindow()
     {
@@ -113,7 +147,7 @@ internal sealed class TrayContext : ApplicationContext
             _currentIcon = next;
         }
 
-        string tip = st.Phase switch
+        string tip = st.HaltNotice.Length > 0 ? "LZX: " + st.HaltNotice : st.Phase switch
         {
             Phase.Working => $"LZX: compressing {st.Game}",
             Phase.Waiting => $"LZX: waiting - {st.WaitReason}",
@@ -128,10 +162,20 @@ internal sealed class TrayContext : ApplicationContext
         }
     }
 
-    private void ExitApp()
+    /// <summary>
+    /// Exit (tray menu, uninstall, or the installer of an update): stop taking work, let Windows finish the current file
+    /// (no timeout; the tray and Status page stay live and say so), then save and exit.
+    /// </summary>
+    private async void ExitApp()
     {
         if (_exiting) return;
         _exiting = true;
+        try
+        {
+            _engine.BeginStop();
+            await _engine.WhenStoppedAsync();
+        }
+        catch (Exception ex) { Log.Write("Exit: waiting for the worker failed: " + ex.Message); }
         _anim.Stop();
         _tray.Visible = false;
         _engine.Dispose();

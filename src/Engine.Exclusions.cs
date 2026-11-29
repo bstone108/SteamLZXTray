@@ -103,7 +103,7 @@ internal sealed partial class Engine
         {
             foreach (var key in keys)
             {
-                if (_stop) return true;
+                if (Halting) return true;
                 if (!StillQueued(key, GameListAction.Decompress)) continue;
 
                 var unit = ResolveGameListUnit(key);
@@ -206,7 +206,7 @@ internal sealed partial class Engine
         bool finished = DecompressDir(u, u.Root, "", ref removed, ref inUse, ref failed);
         if (!finished)
         {
-            if (_stop) Log.Write($"{u.DisplayName}: decompression paused at the current file (will resume).");
+            if (Halting) Log.Write($"{u.DisplayName}: decompression paused at the current file (will resume).");
             return false;
         }
         if (inUse > 0)
@@ -246,7 +246,7 @@ internal sealed partial class Engine
         }
         foreach (var e in entries)
         {
-            if (_stop) return false;
+            if (Halting) return false;
             if (!StillQueued(u.Key, GameListAction.Decompress)) return true;
 
             string childFull = Path.Combine(full, e.Name);

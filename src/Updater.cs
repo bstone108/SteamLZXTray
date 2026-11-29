@@ -9,30 +9,32 @@ namespace SteamLZXTray;
 
 /// <summary>
 /// Background auto-update from GitHub Releases (latest, non-draft, non-prerelease).
-/// Downloads SteamLZXTray.exe + SHA256SUMS.txt, verifies, then launches the download with --update;
-/// the normal installer path stops this instance (state saved), replaces the exe and relaunches.
+/// Downloads SteamLZXTray.exe + SHA256SUMS.txt, verifies and stages them, then runs an <see cref="UpdateHandoff"/>:
+/// wait for the window to close, pause after the current file, and only then launch the staged exe with --update
+/// (installer mode), which stops this already-paused instance, replaces the exe and relaunches.
+/// A handoff that was started but never finished (killed, reboot) is resumed at the next start before any work runs.
 /// </summary>
 internal sealed class Updater : IDisposable
 {
     public const string LatestUrl = "https://api.github.com/repos/bstone108/SteamLZXTray/releases/latest";
     private static readonly TimeSpan FirstDelay = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan Interval = TimeSpan.FromHours(6);
+    private static readonly TimeSpan RetryAfterFailedLaunch = TimeSpan.FromMinutes(30);
+    /// <summary>Launches of one staged update before it is discarded (the next check downloads it again).</summary>
+    private const int MaxLaunchAttempts = 3;
+    /// <summary>In a staged update folder: the handoff was committed; holds the launch attempt count.</summary>
+    private const string HandoffMarker = "handoff.pending";
 
-    private readonly Func<AppSettings> _settings;
+    private readonly IUpdateHost _host;
     private readonly System.Threading.Timer _timer;
+    private readonly System.Threading.Timer _retryTimer;
     private readonly SemaphoreSlim _busy = new(1, 1);
     private readonly object _lock = new();
     private string _lastResult = "not checked yet";
-    // Staged update: downloaded and verified, waiting for the main window to close before installing.
-    private volatile bool _uiOpen;
-    private string? _stagedTag;
-    private string? _stagedExe;
-    private int _launchStarted;
+    private UpdateHandoff? _handoff; // guarded by _lock; one at a time
 
     public static string UpdatesDir => Path.Combine(AppPaths.Dir, "updates");
 
-    /// <summary>Raised (thread pool) right before the downloaded installer is launched.</summary>
-    public event Action<string>? InstallStarting;
     /// <summary>Raised when a newer version is found but auto-install is off.</summary>
     public event Action<string>? UpdateAvailable;
 
@@ -44,23 +46,16 @@ internal sealed class Updater : IDisposable
     private volatile bool _netAvailable = true;
     private int _waitingForNetwork; // 1 while the wait loop runs
 
-    public Updater(Func<AppSettings> settings)
+    public Updater(IUpdateHost host)
     {
-        _settings = settings;
+        _host = host;
         NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
         _timer = new System.Threading.Timer(_ => _ = CheckAsync(forceInstall: false), null, FirstDelay, Interval);
+        _retryTimer = new System.Threading.Timer(_ => RetryStaged(), null, Timeout.Infinite, Timeout.Infinite);
     }
 
-    /// <summary>True while the main window is visible. Closing it applies a staged auto-update.</summary>
-    public bool UiOpen
-    {
-        get => _uiOpen;
-        set
-        {
-            _uiOpen = value;
-            if (!value) _ = Task.Run(() => TryLaunchStaged(forceInstall: false));
-        }
-    }
+    /// <summary>True from the start of a handoff until it fails or the app exits.</summary>
+    public bool HandoffActive { get { lock (_lock) return _handoff != null; } }
 
     private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
     {
@@ -161,6 +156,15 @@ internal sealed class Updater : IDisposable
     /// </summary>
     public async Task<string?> CheckAsync(bool forceInstall)
     {
+        lock (_lock)
+        {
+            if (_handoff != null)
+            {
+                // Already handing off: --update / Install now only skips the wait for the window to close.
+                if (forceInstall) { _handoff.SkipWindowWait(); Log.Write($"Update {_handoff.Update.Tag}: install now requested; not waiting for the window to close."); }
+                return _handoff.Update.Tag;
+            }
+        }
         if (!await _busy.WaitAsync(0)) return null;
         try
         {
@@ -192,14 +196,15 @@ internal sealed class Updater : IDisposable
                 }
             if (exeUrl == null || sumsUrl == null) { SetResult($"{tag} is newer but its assets are incomplete; skipped"); return null; }
 
-            if (!(_settings().AutoInstallUpdates || forceInstall))
+            if (!(_host.AutoInstallAllowed || forceInstall))
             {
                 SetResult($"update available: {tag} (automatic install is off)");
                 UpdateAvailable?.Invoke(tag);
                 return tag;
             }
 
-            await DownloadVerifyAndLaunch(http, tag, exeUrl, sumsUrl, forceInstall);
+            var staged = await DownloadAndVerify(http, tag, exeUrl, sumsUrl);
+            if (staged != null) StartHandoff(staged, skipWindowWait: forceInstall);
             return tag;
         }
         catch (Exception ex) when (IsNoNetwork(ex))
@@ -216,70 +221,180 @@ internal sealed class Updater : IDisposable
         finally { _busy.Release(); }
     }
 
-    private async Task DownloadVerifyAndLaunch(HttpClient http, string tag, string exeUrl, string sumsUrl, bool forceInstall)
+    /// <summary>Download (or reuse a previously staged copy) and verify. Null if verification failed.</summary>
+    private async Task<StagedUpdate?> DownloadAndVerify(HttpClient http, string tag, string exeUrl, string sumsUrl)
     {
-        string dir = Path.Combine(UpdatesDir, tag.TrimStart('v', 'V'));
-        Directory.CreateDirectory(dir);
-        string exe = Path.Combine(dir, "SteamLZXTray.exe");
-        string sums = Path.Combine(dir, "SHA256SUMS.txt");
+        var staged = new StagedUpdate(tag, Path.Combine(UpdatesDir, tag.TrimStart('v', 'V')));
+        Directory.CreateDirectory(staged.Dir);
 
         // Reuse a previously staged, already-verified copy when it still matches SHA256SUMS.
-        if (!TryVerifyStaged(exe, sums, out _, out _))
-        {
-            Log.Write($"Downloading update {tag} to {dir}");
-            SetProgress($"downloading {tag}...");
-            await Download(http, sumsUrl, sums);
-            await Download(http, exeUrl, exe);
-            SetProgress($"verifying {tag}...");
-            if (!TryVerifyStaged(exe, sums, out var actual, out var expected))
-            {
-                try { Directory.Delete(dir, true); } catch (Exception ex) { Log.Write("Could not delete bad download: " + ex.Message); }
-                SetResult($"{tag} download FAILED verification (expected {expected ?? "none"}, got {actual}); deleted, not installed");
-                return;
-            }
-        }
+        if (TryVerifyStaged(staged.Exe, staged.Sums, out _, out _)) return staged;
 
-        lock (_lock) { _stagedTag = tag; _stagedExe = exe; }
-        if (!forceInstall && _uiOpen)
-        {
-            SetResult($"{tag} staged; will install when the window is closed");
-            return;
-        }
-        LaunchStaged(exe, tag);
+        Log.Write($"Downloading update {tag} to {staged.Dir}");
+        SetProgress($"downloading {tag}...");
+        await Download(http, sumsUrl, staged.Sums);
+        await Download(http, exeUrl, staged.Exe);
+        SetProgress($"verifying {tag}...");
+        if (TryVerifyStaged(staged.Exe, staged.Sums, out var actual, out var expected)) return staged;
+
+        Discard(staged);
+        SetResult($"{tag} download FAILED verification (expected {expected ?? "none"}, got {actual}); deleted, not installed");
+        return null;
     }
 
-    /// <summary>Apply a staged update if the window is closed (or when the user explicitly asked to install).</summary>
-    private void TryLaunchStaged(bool forceInstall)
+    /// <summary>
+    /// At startup, before the engine starts: a staged update whose handoff was committed but never completed (killed,
+    /// reboot, failed install). Re-verified; a bad copy or one that already failed <see cref="MaxLaunchAttempts"/> times is
+    /// discarded (null, normal start). The caller holds the engine and calls <see cref="ResumeHandoff"/>.
+    /// </summary>
+    public static StagedUpdate? FindUnfinishedHandoff()
     {
-        string? tag, exe;
-        lock (_lock) { tag = _stagedTag; exe = _stagedExe; }
-        if (tag == null || exe == null) return;
-        if (!forceInstall)
-        {
-            if (_uiOpen) return;
-            if (!_settings().AutoInstallUpdates) return;
-        }
-        if (!File.Exists(exe)) return;
-        LaunchStaged(exe, tag);
-    }
-
-    private void LaunchStaged(string exe, string tag)
-    {
-        if (Interlocked.Exchange(ref _launchStarted, 1) == 1) return; // already launching (window-close vs check race)
         try
         {
-            SetResult($"{tag} downloaded and verified; installing");
-            InstallStarting?.Invoke(tag);
-            var psi = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) ?? UpdatesDir };
-            psi.ArgumentList.Add("--update");
-            Process.Start(psi);
-            // The launched installer signals this instance to save state and exit.
+            if (!Directory.Exists(UpdatesDir)) return null;
+            var newest = Directory.GetDirectories(UpdatesDir)
+                .Select(d => (Dir: d, Version: ParseVersion(Path.GetFileName(d))))
+                .Where(x => x.Version != null && x.Version > RunningVersion && File.Exists(Path.Combine(x.Dir, HandoffMarker)))
+                .OrderByDescending(x => x.Version)
+                .FirstOrDefault();
+            if (newest.Dir == null) return null;
+
+            var staged = new StagedUpdate("v" + Path.GetFileName(newest.Dir), newest.Dir);
+            int attempts = ReadAttempts(staged);
+            if (attempts >= MaxLaunchAttempts)
+            {
+                Log.Write($"Update {staged.Tag}: handoff already failed {attempts} time(s); discarding the staged copy (the next check downloads it again).");
+                Discard(staged);
+                return null;
+            }
+            if (!TryVerifyStaged(staged.Exe, staged.Sums, out var actual, out var expected))
+            {
+                Log.Write($"Update {staged.Tag}: unfinished handoff found, but the staged copy failed verification (expected {expected ?? "none"}, got {actual}); discarded, starting normally.");
+                Discard(staged);
+                return null;
+            }
+            Log.Write($"Update {staged.Tag}: a handoff was started but never finished (attempt {attempts} of {MaxLaunchAttempts} so far); handing off before any work resumes.");
+            return staged;
         }
         catch (Exception ex)
         {
-            Interlocked.Exchange(ref _launchStarted, 0);
-            SetResult($"{tag} staged, but the installer could not be started: {ex.Message}");
+            Log.Write("Update: checking for an unfinished handoff failed: " + ex.Message);
+            return null;
         }
+    }
+
+    /// <summary>Resume an unfinished handoff found at startup (no wait for the window; it is closed at startup anyway).</summary>
+    public void ResumeHandoff(StagedUpdate staged) => StartHandoff(staged, skipWindowWait: true);
+
+    private void StartHandoff(StagedUpdate staged, bool skipWindowWait)
+    {
+        UpdateHandoff handoff;
+        lock (_lock)
+        {
+            if (_handoff != null)
+            {
+                if (skipWindowWait) _handoff.SkipWindowWait();
+                return;
+            }
+            handoff = _handoff = new UpdateHandoff(staged, _host, Verify, Launch, SetResult);
+            if (skipWindowWait) handoff.SkipWindowWait();
+        }
+        // Committed: if this process ends before the handoff completes, the next start resumes it before working.
+        if (!File.Exists(Path.Combine(staged.Dir, HandoffMarker))) WriteAttempts(staged, 0);
+        _ = Task.Run(() => RunHandoff(handoff));
+    }
+
+    private async Task RunHandoff(UpdateHandoff handoff)
+    {
+        var staged = handoff.Update;
+        HandoffOutcome outcome;
+        try { outcome = await handoff.RunAsync(_cts.Token); }
+        catch (OperationCanceledException) { return; } // app exiting; the marker resumes the handoff next start
+        catch (Exception ex)
+        {
+            Log.Write($"Update {staged.Tag}: handoff error: {ex}");
+            try { _host.EndHold("update handoff error"); } catch { }
+            outcome = HandoffOutcome.LaunchFailed;
+        }
+
+        switch (outcome)
+        {
+            case HandoffOutcome.Abandoned:
+                TryDelete(Path.Combine(staged.Dir, HandoffMarker));
+                break;
+            case HandoffOutcome.VerifyFailed:
+                Discard(staged);
+                break;
+            case HandoffOutcome.LaunchFailed:
+                if (ReadAttempts(staged) >= MaxLaunchAttempts)
+                {
+                    Discard(staged);
+                    SetResult($"{staged.Tag}: handoff failed {MaxLaunchAttempts} times; discarded (the next check downloads it again)");
+                }
+                else
+                {
+                    SetResult($"{staged.Tag}: handoff failed; work resumed, retrying in {RetryAfterFailedLaunch.TotalMinutes:0} min");
+                    _retryTimer.Change(RetryAfterFailedLaunch, Timeout.InfiniteTimeSpan);
+                }
+                break;
+        }
+        lock (_lock) if (ReferenceEquals(_handoff, handoff)) _handoff = null;
+    }
+
+    /// <summary>Retry after a failed launch: same staged copy, same order (window closed, pause, verify, launch).</summary>
+    private void RetryStaged()
+    {
+        try
+        {
+            if (HandoffActive) return;
+            var staged = FindUnfinishedHandoff();
+            if (staged != null) StartHandoff(staged, skipWindowWait: false);
+        }
+        catch (Exception ex) { Log.Write("Update retry failed: " + ex.Message); }
+    }
+
+    private static bool Verify(StagedUpdate s) => TryVerifyStaged(s.Exe, s.Sums, out _, out _);
+
+    /// <summary>Starts the staged exe in installer mode. Returns a task that completes when it exits, or null if it didn't start.</summary>
+    private Task? Launch(StagedUpdate s)
+    {
+        try
+        {
+            WriteAttempts(s, ReadAttempts(s) + 1);
+            var psi = new ProcessStartInfo(s.Exe) { UseShellExecute = false, WorkingDirectory = s.Dir };
+            psi.ArgumentList.Add("--update");
+            var p = Process.Start(psi) ?? throw new InvalidOperationException("Process.Start returned null");
+            Log.Write($"Update {s.Tag}: installer started (pid {p.Id}); it stops this paused instance and installs.");
+            return p.WaitForExitAsync().ContinueWith(_ => p.Dispose(), TaskScheduler.Default);
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"Update {s.Tag}: the installer could not be started: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static int ReadAttempts(StagedUpdate s)
+    {
+        try { return int.TryParse(File.ReadAllText(Path.Combine(s.Dir, HandoffMarker)).Trim(), out int n) ? n : 0; }
+        catch { return 0; }
+    }
+
+    private static void WriteAttempts(StagedUpdate s, int attempts)
+    {
+        try { File.WriteAllText(Path.Combine(s.Dir, HandoffMarker), attempts.ToString()); }
+        catch (Exception ex) { Log.Write($"Update {s.Tag}: could not write the handoff marker: {ex.Message}"); }
+    }
+
+    private static void Discard(StagedUpdate s)
+    {
+        try { if (Directory.Exists(s.Dir)) Directory.Delete(s.Dir, true); }
+        catch (Exception ex) { Log.Write($"Could not delete staged update {s.Dir}: {ex.Message}"); }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); } catch { }
     }
 
     /// <summary>True if exe + SHA256SUMS.txt are present and the hash matches.</summary>
@@ -348,6 +463,7 @@ internal sealed class Updater : IDisposable
         NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
         try { _cts.Cancel(); } catch { }
         _timer.Dispose();
+        _retryTimer.Dispose();
         // _busy is deliberately not disposed: a check still in flight releases it in its finally block, and
         // releasing a disposed SemaphoreSlim throws. It holds no OS handle unless AvailableWaitHandle is used.
     }

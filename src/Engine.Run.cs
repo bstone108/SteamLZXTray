@@ -60,6 +60,9 @@ internal sealed partial class Engine
     private void WorkerMain()
     {
         ApplyLowPriority();
+        // A handoff resumed at startup holds the engine before it starts: nothing is scanned or compressed first.
+        if (_updateHold) ParkForUpdate();
+        if (_stop) return;
         Thread.Sleep(3000); // let library discovery + sampler warm up
         if (_state.ActiveRun == RunKind.None)
             RunGuarded("Startup ACF scan", () => ScanSteamManifests("Startup"));
@@ -73,11 +76,18 @@ internal sealed partial class Engine
         {
             try
             {
+                // Update handoff: the walk stopped at a file boundary; wait here until the installer stops us.
+                if (_updateHold)
+                {
+                    ParkForUpdate();
+                    continue;
+                }
+
                 // Exclusion list desired-state work (decompress first, then compress-verify) beats any pass.
                 if (HasPendingGameListWork)
                 {
                     ProcessGameListQueue();
-                    if (HasPendingGameListWork && !_stop)
+                    if (HasPendingGameListWork && !Halting)
                     {
                         SetPhase(_paused ? Phase.Paused : Phase.Waiting, "Waiting to finish Exclusion list changes");
                         _wake.WaitOne(TimeSpan.FromSeconds(30));
@@ -195,7 +205,7 @@ internal sealed partial class Engine
 
     private enum UnitResult { Completed, Incomplete, Aborted }
 
-    private bool ShouldAbort => _stop || _manualRequested;
+    private bool ShouldAbort => Halting || _manualRequested;
 
     private void ExecuteRun()
     {

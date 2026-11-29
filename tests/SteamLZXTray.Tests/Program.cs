@@ -35,6 +35,14 @@ var tests = new (string Name, Action Body)[]
     ("Exclusion list: only a click on the checkbox toggles, not the rest of the row", CheckboxHitTest),
     ("WOF backing parse: LZX vs other algorithm/provider (bytes captured from Windows)", WofBackingParse),
     ("Saved bytes come from real allocation before/after, never phantom", WofSavedBytes),
+    ("Update handoff order: window closed -> pause -> current file done -> verify -> save -> launch", HandoffOrder),
+    ("Update handoff: installer is not launched until the current file is finished (no timeout)", HandoffWaitsForCurrentFile),
+    ("Update handoff: --update skips the window wait but still pauses first", HandoffUpdateFlagSkipsWindowWait),
+    ("Update handoff: reopening the window while paused does not abort it", HandoffWindowReopenedKeepsGoing),
+    ("Update handoff: re-verification failure resumes work, no launch", HandoffVerifyFailureResumes),
+    ("Update handoff: installer fails to start or ends early -> work resumes", HandoffLaunchFailureResumes),
+    ("Update handoff: auto-install turned off while the window is open -> abandoned, never paused", HandoffAbandonedWhenAutoOff),
+    ("Update handoff: app exit while waiting for the file cancels without resuming", HandoffCancelledOnExit),
 };
 
 int failed = 0;
@@ -655,4 +663,141 @@ static void CheckboxHitTest()
     Check(!GameListRows.IsOnCheckbox(new System.Drawing.Point(290, centre.Y), row, glyph), "the right end of the row does not toggle");
     Check(!GameListRows.IsOnCheckbox(new System.Drawing.Point(centre.X, row.Y - 1), row, glyph), "a point above the row (previous row) does not toggle");
     Check(!GameListRows.IsOnCheckbox(new System.Drawing.Point(centre.X, row.Bottom), row, glyph), "a point below the row (next row) does not toggle");
+}
+
+// ---------------------------------------------------------------------- update handoff
+
+static (UpdateHandoff Handoff, FakeUpdateHost Host, List<string> Events) NewHandoff(
+    bool windowOpen = false, bool verifyOk = true, Func<Task?>? launch = null)
+{
+    var events = new List<string>();
+    var host = new FakeUpdateHost(events) { WindowOpen = windowOpen };
+    var staged = new StagedUpdate("v2099.01.01.01", Path.GetTempPath());
+    var handoff = new UpdateHandoff(staged, host,
+        _ => { lock (events) events.Add("verify"); return verifyOk; },
+        _ => { lock (events) events.Add("launch"); return launch != null ? launch() : new TaskCompletionSource().Task; },
+        _ => { }, TimeSpan.FromMilliseconds(10));
+    return (handoff, host, events);
+}
+
+static void Eventually(Func<bool> condition, string message)
+{
+    var until = DateTime.UtcNow.AddSeconds(5);
+    while (!condition()) { if (DateTime.UtcNow > until) throw new Exception(message); Thread.Sleep(5); }
+}
+
+static string Joined(List<string> events) { lock (events) return string.Join(",", events); }
+
+static void HandoffOrder()
+{
+    var (h, host, ev) = NewHandoff(windowOpen: true);
+    using var cts = new CancellationTokenSource();
+    var run = h.RunAsync(cts.Token);
+    Thread.Sleep(100);
+    Check(Joined(ev) == "", "nothing may happen while the window is open: " + Joined(ev));
+    host.WindowOpen = false;
+    Eventually(() => Joined(ev) == "hold,wait-held", "after the window closes it pauses and waits: " + Joined(ev));
+    host.Held.SetResult();
+    Eventually(() => Joined(ev) == "hold,wait-held,verify,save,launch", "order: " + Joined(ev));
+    Check(!run.IsCompleted, "a launched handoff waits for the installer to stop this instance");
+    cts.Cancel();
+}
+
+static void HandoffWaitsForCurrentFile()
+{
+    var (h, host, ev) = NewHandoff();
+    using var cts = new CancellationTokenSource();
+    _ = h.RunAsync(cts.Token);
+    Eventually(() => Joined(ev) == "hold,wait-held", "pause requested: " + Joined(ev));
+    Thread.Sleep(300); // a long file: still compressing
+    Check(Joined(ev) == "hold,wait-held", "installer must not start while the current file is running: " + Joined(ev));
+    host.Held.SetResult();
+    Eventually(() => Joined(ev).EndsWith("launch"), "launches once the file is done: " + Joined(ev));
+    cts.Cancel();
+}
+
+static void HandoffUpdateFlagSkipsWindowWait()
+{
+    var (h, host, ev) = NewHandoff(windowOpen: true);
+    h.SkipWindowWait();
+    using var cts = new CancellationTokenSource();
+    _ = h.RunAsync(cts.Token);
+    Eventually(() => Joined(ev) == "hold,wait-held", "--update pauses with the window still open: " + Joined(ev));
+    host.Held.SetResult();
+    Eventually(() => Joined(ev).EndsWith("launch"), "then launches: " + Joined(ev));
+    cts.Cancel();
+}
+
+static void HandoffWindowReopenedKeepsGoing()
+{
+    var (h, host, ev) = NewHandoff();
+    using var cts = new CancellationTokenSource();
+    var run = h.RunAsync(cts.Token);
+    Eventually(() => Joined(ev) == "hold,wait-held", "paused: " + Joined(ev));
+    host.WindowOpen = true; // reopened during the pause
+    Thread.Sleep(50);
+    host.Held.SetResult();
+    Eventually(() => Joined(ev).EndsWith("launch"), "still launches with the window open: " + Joined(ev));
+    Check(!Joined(ev).Contains("end-hold"), "the hold must not be released");
+    cts.Cancel();
+}
+
+static void HandoffVerifyFailureResumes()
+{
+    var (h, host, ev) = NewHandoff(verifyOk: false);
+    host.Held.SetResult();
+    var outcome = h.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
+    Check(outcome == HandoffOutcome.VerifyFailed, "outcome " + outcome);
+    Check(Joined(ev) == "hold,wait-held,verify,end-hold", "order: " + Joined(ev));
+}
+
+static void HandoffLaunchFailureResumes()
+{
+    var (h, host, ev) = NewHandoff(launch: () => null);
+    host.Held.SetResult();
+    var outcome = h.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
+    Check(outcome == HandoffOutcome.LaunchFailed, "could not start: outcome " + outcome);
+    Check(Joined(ev) == "hold,wait-held,verify,save,launch,end-hold", "could not start: " + Joined(ev));
+
+    var (h2, host2, ev2) = NewHandoff(launch: () => Task.CompletedTask); // installer exited without stopping us
+    host2.Held.SetResult();
+    outcome = h2.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
+    Check(outcome == HandoffOutcome.LaunchFailed, "ended early: outcome " + outcome);
+    Check(Joined(ev2).EndsWith("launch,end-hold"), "ended early: " + Joined(ev2));
+}
+
+static void HandoffAbandonedWhenAutoOff()
+{
+    var (h, host, ev) = NewHandoff(windowOpen: true);
+    host.AutoInstallAllowed = false;
+    var outcome = h.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
+    Check(outcome == HandoffOutcome.Abandoned, "outcome " + outcome);
+    Check(Joined(ev) == "", "never paused: " + Joined(ev));
+}
+
+static void HandoffCancelledOnExit()
+{
+    var (h, host, ev) = NewHandoff();
+    using var cts = new CancellationTokenSource();
+    var run = h.RunAsync(cts.Token);
+    Eventually(() => Joined(ev) == "hold,wait-held", "paused: " + Joined(ev));
+    cts.Cancel();
+    try { run.GetAwaiter().GetResult(); throw new Exception("expected cancellation"); }
+    catch (OperationCanceledException) { }
+    Check(Joined(ev) == "hold,wait-held", "no launch and no resume on exit: " + Joined(ev));
+}
+
+sealed class FakeUpdateHost : IUpdateHost
+{
+    private readonly List<string> _events;
+    public FakeUpdateHost(List<string> events) => _events = events;
+    public volatile bool Open;
+    public bool WindowOpen { get => Open; set => Open = value; }
+    public bool AutoInstallAllowed { get; set; } = true;
+    public TaskCompletionSource Held { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private void Add(string e) { lock (_events) _events.Add(e); }
+    public void BeginHold(string tag) => Add("hold");
+    public Task WaitUntilHeldAsync(CancellationToken ct) { Add("wait-held"); return Held.Task.WaitAsync(ct); }
+    public void EndHold(string reason) => Add("end-hold");
+    public void SaveState() => Add("save");
 }

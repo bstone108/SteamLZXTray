@@ -19,6 +19,7 @@
     <Compile Include="../../src/Savings.cs" Link="src/Savings.cs" />
     <Compile Include="../../src/SkipList.cs" Link="src/SkipList.cs" />
     <Compile Include="../../src/StateMigrations.cs" Link="src/StateMigrations.cs" />
+    <Compile Include="../../src/UpdateHandoff.cs" Link="src/UpdateHandoff.cs" />
     <Compile Include="../../src/Vdf.cs" Link="src/Vdf.cs" />
     <Compile Include="../../src/WofInfo.cs" Link="src/WofInfo.cs" />
   </ItemGroup>

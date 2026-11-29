@@ -54,6 +54,12 @@ internal sealed partial class MainForm : Form
 
     public Updater? Updater { get; set; }
 
+    /// <summary>True while the window is shown (readable from any thread).</summary>
+    public bool IsShown => _shown;
+    private volatile bool _shown;
+    /// <summary>Pausing for an update handoff: only the Status page can be shown.</summary>
+    private volatile bool _statusLocked;
+
     /// <summary>Set by the tray context: saves state and exits the app.</summary>
     public Action? ExitRequested { get; set; }
 
@@ -77,6 +83,7 @@ internal sealed partial class MainForm : Form
         tabs.TabPages.Add(logTab);
         tabs.TabPages.Add(InstructionsTab.Build());
         Controls.Add(tabs);
+        tabs.Selecting += (_, e) => { if (_statusLocked && e.TabPage != _statusPage) e.Cancel = true; };
 
         _btnRun.Click += (_, _) => _engine.RunNow();
         _btnPause.Click += (_, _) => _engine.SetPaused(!_engine.Paused);
@@ -144,10 +151,21 @@ internal sealed partial class MainForm : Form
         _timer.Tick += (_, _) => RefreshStatus();
         VisibleChanged += (_, _) =>
         {
-            if (Updater != null) Updater.UiOpen = Visible;
+            _shown = Visible;
+            if (Visible && _statusLocked) _tabs.SelectedTab = _statusPage;
             if (Visible) { LoadSettingsToUi(); _lastLibRows = -1; RefreshLibraries(); RefreshGameList(); RefreshStatus(); _timer.Start(); }
             else _timer.Stop();
         };
+    }
+
+    /// <summary>
+    /// Update handoff in progress: keep the window on the Status page (it shows what the pause is waiting for) until the
+    /// handoff completes or is called off. Reopening the window does not abort the update. Any thread.
+    /// </summary>
+    public void SetStatusLock(bool locked)
+    {
+        _statusLocked = locked;
+        if (locked && IsHandleCreated) BeginInvoke(new Action(() => _tabs.SelectedTab = _statusPage));
     }
 
     private TabPage BuildStatusTab()
@@ -485,7 +503,8 @@ internal sealed partial class MainForm : Form
             Phase.Paused => "Paused",
             _ => "Idle",
         };
-        _valWait.Text = st.Phase is Phase.Waiting or Phase.Paused && st.WaitReason.Length > 0 ? st.WaitReason : "-";
+        _valWait.Text = st.HaltNotice.Length > 0 ? st.HaltNotice
+            : st.Phase is Phase.Waiting or Phase.Paused && st.WaitReason.Length > 0 ? st.WaitReason : "-";
         _valLibrary.Text = st.Library.Length > 0 ? st.Library : "-";
         _valGame.Text = st.Game.Length > 0 ? st.Game : "-";
         _valFile.Text = st.File.Length > 0 ? st.File : "-";

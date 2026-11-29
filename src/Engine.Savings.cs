@@ -12,7 +12,7 @@ internal sealed partial class Engine
     /// <summary>Per-file throttle for measuring: honours Stop, Run Now and an explicit Pause.</summary>
     private bool MeasureProceed()
     {
-        if ((++_measureTick & 63) != 0) return !_stop;
+        if ((++_measureTick & 63) != 0) return !Halting;
         return !ShouldAbort && WaitUnlessPaused();
     }
 
@@ -94,7 +94,7 @@ internal sealed partial class Engine
         Log.Write($"Measuring saved space for {todo.Count} game(s) with no figure yet.");
         foreach (var u in todo)
         {
-            if (_stop || _manualRequested) return;
+            if (ShouldAbort) return;
             lock (_lock) { _curGame = u.DisplayName; _curFile = "(measuring)"; _curLib = u.Library.Path; _curVolume = u.Library.VolumeRoot; }
             if (!MeasureUnit(u, out var gs)) break;
             // Record even a 0 result as "measured" so it is not re-measured every start.

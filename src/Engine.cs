@@ -98,6 +98,7 @@ internal sealed partial class Engine : IDisposable
     public void Start()
     {
         ThreadPool.QueueUserWorkItem(_ => RefreshLibraries());
+        _workerStarted = true;
         _worker.Start();
     }
 
@@ -172,8 +173,9 @@ internal sealed partial class Engine : IDisposable
         string volume;
         lock (_lock)
         {
-            st.Phase = _paused ? Phase.Paused : _phase;
+            st.Phase = _paused || _parked.IsSet ? Phase.Paused : _phase;
             st.WaitReason = _waitReason;
+            st.HaltNotice = HaltNotice();
             st.Library = _curLib;
             st.Game = _curGame;
             st.File = _curFile;
@@ -235,20 +237,11 @@ internal sealed partial class Engine : IDisposable
         catch (Exception ex) { Log.Write($"{what} failed: {ex}"); }
     }
 
+    /// <summary>Stops the worker after the current file (no timeout; see <see cref="BeginStop"/>), then saves and cleans up.</summary>
     public void Dispose()
     {
-        _stop = true;
-        _wake.Set();
-        // The worker stops at the next file boundary. A large file may still be compressing inside the kernel call,
-        // which can't be interrupted; Windows finishes it before the process can end.
-        if (_worker.IsAlive)
-        {
-            string current;
-            lock (_lock) current = _curFile;
-            Log.Write($"Exit: stopping after the current file{(current.Length > 0 ? " (" + current + ")" : "")}...");
-            if (!_worker.Join(5000))
-                Log.Write("Exit: still finishing the current file; the process ends when Windows completes it.");
-        }
+        BeginStop();
+        if (_workerStarted) _worker.Join();
         SaveNow();
         DisposeWatchers();
         _debounceTimer.Dispose();

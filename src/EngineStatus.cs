@@ -7,6 +7,8 @@ internal sealed class EngineStatus
 {
     public Phase Phase;
     public string WaitReason = "";
+    /// <summary>Exiting or pausing for an update: what it is waiting for (the current file); "" otherwise.</summary>
+    public string HaltNotice = "";
     public RunKind Run;
     public string Library = "", Game = "", File = "";
     public long RunFilesProcessed, RunFilesCompressed, RunBytesSaved, TotalBytesSaved, TotalFilesCompressed;

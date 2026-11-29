@@ -279,7 +279,7 @@ internal sealed partial class Engine
     {
         while (true)
         {
-            if (_stop) return false;
+            if (Halting) return false;
             if (!_paused)
             {
                 SetPhase(Phase.Working, "");
@@ -299,7 +299,7 @@ internal sealed partial class Engine
         bool waited = false;
         while (true)
         {
-            if (_stop || (abortOnManualRequest && _manualRequested)) return false;
+            if (Halting || (abortOnManualRequest && _manualRequested)) return false;
             if (abortOnManualRequest && ShouldPreemptCompression) return false;
             AppSettings s = Settings;
             string reason = "";
