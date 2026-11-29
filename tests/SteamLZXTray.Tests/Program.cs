@@ -20,7 +20,8 @@ var tests = new (string Name, Action Body)[]
     ("Fmt.Bytes", FmtBytes),
     ("Missing ExcludedGames is an empty list", ExcludedGamesMissingIsEmpty),
     ("Exclusion prune keeps Steam keys when Steam or the library is unavailable", ExclusionPruneIsConservative),
-    ("Exclusion list queue: last click wins and toggling back replaces the opposite action", GameListQueueLastWins),
+    ("Exclusion list flags: check is Pending only; uncheck clears Pending and Complete", GameListFlagsCheckUncheck),
+    ("Skip list PathIsUnderRoot matches a game folder and not a sibling", SkipListPathIsUnderRoot),
 };
 
 int failed = 0;
@@ -77,7 +78,7 @@ static void RunStatePropertyNames()
         "TriggeredUnitKeys", "PendingTriggerKeys", "LastScheduledRunUtc", "LastRunCompletedUtc",
         "TotalBytesSaved", "TotalFilesCompressed", "RunBytesSaved", "RunFilesProcessed", "RunFilesCompressed",
         "HasPassStartSnapshot", "IgnoreGameLogForPass", "PassStartSnapshot", "HasLastKnownSteamState", "LastKnownSteamState",
-        "PendingGameListActions",
+        "PendingGameListActions", "CompletedDecompressKeys", "DecompressStuck",
     }, "state.json");
     SameSet(PropertyNames(new SteamGameState()), new[] { "Name", "BuildId", "LastUpdated", "SizeOnDisk", "StateFlags" }, "snapshot entry");
 }
@@ -127,11 +128,13 @@ static void CurrentStateLoads()
 static void RunStateNulls()
 {
     var s = RunState.Normalize(LoadJson("""
-        { "PassStartSnapshot": null, "LastKnownSteamState": null, "PendingTriggerKeys": null, "TriggeredUnitKeys": null, "PendingGameListActions": null }
+        { "PassStartSnapshot": null, "LastKnownSteamState": null, "PendingTriggerKeys": null, "TriggeredUnitKeys": null, "PendingGameListActions": null, "CompletedDecompressKeys": null }
         """, () => new RunState()));
     Check(s.PassStartSnapshot != null && s.LastKnownSteamState != null, "dictionaries");
     Check(s.PendingTriggerKeys != null && s.TriggeredUnitKeys != null, "lists");
     Check(s.PendingGameListActions != null && s.PendingGameListActions.Count == 0, "PendingGameListActions empty");
+    Check(s.CompletedDecompressKeys != null && s.CompletedDecompressKeys.Count == 0, "CompletedDecompressKeys empty");
+    Check(!s.DecompressStuck, "DecompressStuck defaults false");
 }
 
 static void RunStateRoundTrip()
@@ -360,18 +363,22 @@ static void ExclusionPruneIsConservative()
     Check(!AppSettings.IsSteamExclusionKey("no-pipe"), "no pipe");
 }
 
-static void GameListQueueLastWins()
+static void GameListFlagsCheckUncheck()
 {
     var s = new RunState();
-    s.SetGameListAction("L|1", GameListAction.Decompress);
-    s.SetGameListAction("L|2", GameListAction.Compress);
-    Check(s.PendingGameListActions.Count == 2, "two games");
-    s.SetGameListAction("L|1", GameListAction.Compress);
-    Check(s.PendingGameListActions.Count == 2, "still two after replace");
-    Check(s.HasGameListAction("l|1", GameListAction.Compress) && !s.HasGameListAction("L|1", GameListAction.Decompress), "last click wins, opposite cancelled");
-    s.SetGameListAction("L|1", GameListAction.Decompress);
-    Check(s.HasGameListAction("L|1", GameListAction.Decompress), "toggle back queues decompress again");
-    Check(s.GameListKeys(GameListAction.Decompress).Count == 1 && s.GameListKeys(GameListAction.Compress).SequenceEqual(new[] { "L|2" }), "other game unchanged");
+    s.SetPendingDecompress("L|1");
+    s.SetPendingDecompress("L|2");
+    Check(s.IsDecompressPending("l|1") && s.IsDecompressPending("L|2"), "check adds Pending");
+    Check(!s.IsDecompressComplete("L|1"), "check is not Complete");
+    s.SetDecompressComplete("L|1");
+    Check(!s.IsDecompressPending("L|1") && s.IsDecompressComplete("L|1"), "finish moves Pending to Complete");
+    Check(s.IsDecompressPending("L|2"), "other game still Pending");
+    s.ClearDecompressFlags("L|1");
+    Check(!s.IsDecompressPending("L|1") && !s.IsDecompressComplete("L|1"), "uncheck clears Pending and Complete");
+    Check(s.IsDecompressPending("L|2"), "other game unchanged");
+    s.SetDecompressComplete("L|2");
+    s.SetPendingDecompress("L|2");
+    Check(s.IsDecompressPending("L|2") && !s.IsDecompressComplete("L|2"), "re-check replaces Complete with Pending");
 
     var loaded = RunState.Normalize(LoadJson("""
         { "PendingGameListActions": [
@@ -379,23 +386,39 @@ static void GameListQueueLastWins()
             { "Key": "a|1", "Action": "Compress" },
             { "Key": "", "Action": "Decompress" },
             null
-          ] }
+          ],
+          "CompletedDecompressKeys": ["A|1", "B|2"] }
         """, () => new RunState()));
-    Check(loaded.PendingGameListActions.Count == 1, "normalize drops blanks and keeps last of a duplicate key");
-    Check(loaded.PendingGameListActions[0].Key == "A|1" && loaded.PendingGameListActions[0].Action == GameListAction.Compress, "last duplicate wins");
+    // Legacy Compress is dropped; last Decompress for A|1 is Pending, so Complete for A|1 is removed.
+    Check(loaded.PendingGameListActions.Count == 1, "normalize drops blanks and legacy Compress");
+    Check(loaded.PendingGameListActions[0].Key == "A|1" && loaded.IsDecompressPending("A|1"), "pending decompress kept");
+    Check(!loaded.IsDecompressComplete("A|1") && loaded.IsDecompressComplete("B|2"), "Pending wins over Complete; other Complete kept");
 
     string path = Path.Combine(Path.GetTempPath(), "lzxtest-" + Guid.NewGuid().ToString("N") + ".json");
     try
     {
         var save = new RunState();
-        save.SetGameListAction(@"D:\Steam|220", GameListAction.Decompress);
+        save.SetPendingDecompress(@"D:\Steam|220");
+        save.SetDecompressComplete(@"D:\Steam|440");
         AtomicJson.Save(path, save);
         var back = RunState.Normalize(AtomicJson.Load(path, () => new RunState()));
-        Check(back.HasGameListAction(@"d:\steam|220", GameListAction.Decompress), "round trip");
+        Check(back.IsDecompressPending(@"d:\steam|220"), "pending round trip");
+        Check(back.IsDecompressComplete(@"d:\steam|440"), "complete round trip");
         Check(File.ReadAllText(path).Contains("\"Decompress\""), "action stored as string");
     }
     finally
     {
         foreach (var f in new[] { path, path + ".bak", path + ".tmp" }) File.Delete(f);
     }
+}
+
+static void SkipListPathIsUnderRoot()
+{
+    string root = @"c:\program files (x86)\steam\steamapps\common\Nuclear Dawn";
+    Check(SkipList.PathIsUnderRoot(root, root), "root itself");
+    Check(SkipList.PathIsUnderRoot(root + @"\nucleardawn\pak01_004.vpk", root), "file under root");
+    Check(SkipList.PathIsUnderRoot(root.ToUpperInvariant() + @"\BASE\a.vtf", root), "case-insensitive");
+    Check(!SkipList.PathIsUnderRoot(root + " extras\\x", root), "suffix sibling not under root");
+    Check(!SkipList.PathIsUnderRoot(@"c:\program files (x86)\steam\steamapps\common\Other Game\file", root), "other game");
+    Check(!SkipList.PathIsUnderRoot("", root) && !SkipList.PathIsUnderRoot(root, ""), "empty");
 }

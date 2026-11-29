@@ -18,10 +18,15 @@ internal sealed class RunState
     public List<string> TriggeredUnitKeys { get; set; } = new();
     public List<string> PendingTriggerKeys { get; set; } = new();
     /// <summary>
-    /// Exclusion list checkbox actions waiting to be applied (decompress if checked, compress if unchecked).
-    /// One entry per game; the last click replaces any previous action. Survives restarts.
+    /// Exclusion list Pending flags: checked games waiting for (or mid) decompression.
+    /// Checking only adds a Pending (Decompress) entry. Unchecking clears it; it does not queue a recompress.
+    /// Survives restarts.
     /// </summary>
     public List<PendingGameListItem> PendingGameListActions { get; set; } = new();
+    /// <summary>Keys whose Exclusion list decompress job finished successfully (Complete; shown green).</summary>
+    public List<string> CompletedDecompressKeys { get; set; } = new();
+    /// <summary>Set when a decompress job walked a previously compressed game and unpacked 0 files (title-bar warning).</summary>
+    public bool DecompressStuck { get; set; }
     public DateTime? LastScheduledRunUtc { get; set; }
     public DateTime? LastRunCompletedUtc { get; set; }
     public long TotalBytesSaved { get; set; }
@@ -50,6 +55,13 @@ internal sealed class RunState
         s.PendingTriggerKeys ??= new();
         s.TriggeredUnitKeys ??= new();
         s.PendingGameListActions = NormalizeGameListActions(s.PendingGameListActions);
+        s.CompletedDecompressKeys = AppSettings.NormalizeKeys(s.CompletedDecompressKeys);
+        // A key cannot be both Pending and Complete; Pending wins.
+        if (s.CompletedDecompressKeys.Count > 0)
+        {
+            var pending = new HashSet<string>(s.PendingGameListActions.Select(x => x.Key), StringComparer.OrdinalIgnoreCase);
+            s.CompletedDecompressKeys.RemoveAll(k => pending.Contains(k));
+        }
         return s;
     }
 
@@ -71,13 +83,15 @@ internal sealed class RunState
         foreach (var raw in items)
         {
             if (raw == null || string.IsNullOrWhiteSpace(raw.Key)) continue;
+            // Legacy uncheck used to queue Compress; that is no longer a queued action.
+            if (raw.Action != GameListAction.Decompress) continue;
             string key = raw.Key.Trim();
             if (index.TryGetValue(key, out int i))
-                list[i].Action = raw.Action; // last action wins; keep the first key's casing
+                list[i].Action = GameListAction.Decompress; // keep the first key's casing
             else
             {
                 index[key] = list.Count;
-                list.Add(new PendingGameListItem { Key = key, Action = raw.Action });
+                list.Add(new PendingGameListItem { Key = key, Action = GameListAction.Decompress });
             }
         }
         return list;
@@ -101,6 +115,33 @@ internal sealed class RunState
 
     internal bool HasGameListAction(string key, GameListAction action) =>
         PendingGameListActions.Any(x => x.Action == action && x.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+
+    internal bool IsDecompressPending(string key) => HasGameListAction(key, GameListAction.Decompress);
+
+    internal bool IsDecompressComplete(string key) =>
+        CompletedDecompressKeys.Any(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Checking a game: add Pending, clear Complete for that key.</summary>
+    internal void SetPendingDecompress(string key)
+    {
+        SetGameListAction(key, GameListAction.Decompress);
+        CompletedDecompressKeys.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Decompress job finished: clear Pending, set Complete.</summary>
+    internal void SetDecompressComplete(string key)
+    {
+        RemoveGameListAction(key);
+        if (!IsDecompressComplete(key))
+            CompletedDecompressKeys.Add(key);
+    }
+
+    /// <summary>Unchecking: clear that game's Pending and Complete flags only (no recompress queue).</summary>
+    internal void ClearDecompressFlags(string key)
+    {
+        RemoveGameListAction(key);
+        CompletedDecompressKeys.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+    }
 }
 
 /// <summary>Desired Exclusion list state for one game, persisted in state.json until it has been applied.</summary>

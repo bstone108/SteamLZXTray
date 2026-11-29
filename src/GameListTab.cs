@@ -1,15 +1,24 @@
 using System.Drawing;
+using System.Windows.Forms.VisualStyles;
 
 namespace SteamLZXTray;
 
 /// <summary>
 /// "Exclusion list" tab: installed Steam games and custom folders, with instant-apply checkboxes.
 /// A fixed bottom strip (outside the scrolling list) holds the note and Add folder.
+/// Pending rows are red; Complete (decompressed) rows are green; unchecked rows stay the default look.
 /// </summary>
 internal sealed partial class MainForm
 {
     private CheckedListBox _lstGames = null!;
     private bool _loadingGameList;
+
+    private static readonly Color PendingBack = Color.FromArgb(255, 228, 228);
+    private static readonly Color PendingBackSelected = Color.FromArgb(255, 200, 200);
+    private static readonly Color PendingFore = Color.FromArgb(176, 0, 0);
+    private static readonly Color CompleteBack = Color.FromArgb(220, 240, 220);
+    private static readonly Color CompleteBackSelected = Color.FromArgb(190, 225, 190);
+    private static readonly Color CompleteFore = Color.FromArgb(0, 110, 40);
 
     private TabPage BuildGameListTab()
     {
@@ -22,8 +31,11 @@ internal sealed partial class MainForm
             CheckOnClick = true,
             HorizontalScrollbar = true,
             Margin = new Padding(0, 0, 0, 6),
+            DrawMode = DrawMode.OwnerDrawFixed,
         };
+        _lstGames.ItemHeight = Math.Max(_lstGames.Font.Height + 4, 18);
         _lstGames.ItemCheck += GameListItemCheck;
+        _lstGames.DrawItem += GameListDrawItem;
 
         var note = new Label
         {
@@ -80,8 +92,65 @@ internal sealed partial class MainForm
         if (_loadingGameList) return;
         if (_lstGames.Items[e.Index] is not ExcludableItem item) return;
         bool excluded = e.NewValue == CheckState.Checked;
+        // Preview row color immediately; SetGameExcluded persists Pending/Complete.
+        item.Pending = excluded;
+        item.Complete = false;
         // ItemCheck fires before the box updates; apply immediately and persist.
-        BeginInvoke(new Action(() => _engine.SetGameExcluded(item.Key, excluded)));
+        BeginInvoke(new Action(() =>
+        {
+            _engine.SetGameExcluded(item.Key, excluded);
+            _lstGames.Invalidate();
+        }));
+    }
+
+    private void GameListDrawItem(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= _lstGames.Items.Count) return;
+        bool isChecked = _lstGames.GetItemChecked(e.Index);
+        var item = _lstGames.Items[e.Index] as ExcludableItem;
+        bool selected = (e.State & DrawItemState.Selected) != 0;
+
+        Color back, fore;
+        if (!isChecked)
+        {
+            back = selected ? SystemColors.Highlight : _lstGames.BackColor;
+            fore = selected ? SystemColors.HighlightText : _lstGames.ForeColor;
+        }
+        else if (item != null && item.Complete && !item.Pending)
+        {
+            back = selected ? CompleteBackSelected : CompleteBack;
+            fore = CompleteFore;
+        }
+        else
+        {
+            // Checked and Pending (or not yet Complete).
+            back = selected ? PendingBackSelected : PendingBack;
+            fore = PendingFore;
+        }
+
+        using (var brush = new SolidBrush(back))
+            e.Graphics.FillRectangle(brush, e.Bounds);
+
+        var checkSize = CheckBoxRenderer.GetGlyphSize(e.Graphics, CheckBoxState.CheckedNormal);
+        int checkX = e.Bounds.X + 2;
+        int checkY = e.Bounds.Y + Math.Max(0, (e.Bounds.Height - checkSize.Height) / 2);
+        bool disabled = (e.State & DrawItemState.Disabled) != 0;
+        var checkState = isChecked
+            ? (disabled ? CheckBoxState.CheckedDisabled : CheckBoxState.CheckedNormal)
+            : (disabled ? CheckBoxState.UncheckedDisabled : CheckBoxState.UncheckedNormal);
+        CheckBoxRenderer.DrawCheckBox(e.Graphics, new Point(checkX, checkY), checkState);
+
+        var textRect = new Rectangle(
+            checkX + checkSize.Width + 4,
+            e.Bounds.Y,
+            Math.Max(0, e.Bounds.Right - (checkX + checkSize.Width + 4) - 2),
+            e.Bounds.Height);
+        string text = _lstGames.GetItemText(_lstGames.Items[e.Index]) ?? "";
+        TextRenderer.DrawText(e.Graphics, text, e.Font ?? _lstGames.Font, textRect, fore,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+        if ((e.State & DrawItemState.Focus) != 0 && (e.State & DrawItemState.NoFocusRect) == 0)
+            ControlPaint.DrawFocusRectangle(e.Graphics, e.Bounds);
     }
 
     private void RefreshGameList()
@@ -92,14 +161,25 @@ internal sealed partial class MainForm
         try
         {
             // Checking a box triggers a library refresh, which used to Clear+re-add and jump to the top.
-            // If the items are the same, only update check marks so scroll and selection stay put.
+            // If the items are the same, only update check marks and Pending/Complete colors.
             if (GameListItemsMatch(items))
             {
+                bool colorsChanged = false;
                 for (int i = 0; i < items.Count; i++)
                 {
                     if (_lstGames.GetItemChecked(i) != items[i].Excluded)
                         _lstGames.SetItemChecked(i, items[i].Excluded);
+                    if (_lstGames.Items[i] is ExcludableItem cur)
+                    {
+                        if (cur.Pending != items[i].Pending || cur.Complete != items[i].Complete)
+                        {
+                            cur.Pending = items[i].Pending;
+                            cur.Complete = items[i].Complete;
+                            colorsChanged = true;
+                        }
+                    }
                 }
+                if (colorsChanged) _lstGames.Invalidate();
                 return;
             }
 

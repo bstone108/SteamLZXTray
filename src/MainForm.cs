@@ -504,6 +504,11 @@ internal sealed partial class MainForm : Form
         _valUpdate.Text = Updater?.LastResult ?? "-";
         _btnPause.Text = _engine.Paused ? "Resume" : "Pause";
 
+        string title = $"Steam LZX Tray {AppInfo.Version}";
+        if (st.DecompressStuck)
+            title += " - Decompress stuck, reboot may fix";
+        if (Text != title) Text = title;
+
         if (Log.Version != _logVersion)
         {
             _logVersion = Log.Version;

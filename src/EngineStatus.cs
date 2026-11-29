@@ -14,4 +14,6 @@ internal sealed class EngineStatus
     public double CpuOther, DiskOtherMBps = -1, DiskTotalMBps = -1;
     public DateTime? LastRunCompletedUtc;
     public string NextSchedule = "";
+    /// <summary>Show "Decompress stuck, reboot may fix" in the window title.</summary>
+    public bool DecompressStuck;
 }

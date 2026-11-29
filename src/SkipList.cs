@@ -70,6 +70,37 @@ internal sealed class SkipList
         }
     }
 
+    /// <summary>True if path is root or a file/folder under it (either slash style).</summary>
+    internal static bool PathIsUnderRoot(string path, string root)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(root)) return false;
+        string r = root.Trim().TrimEnd('\\', '/');
+        if (path.Equals(r, StringComparison.OrdinalIgnoreCase)) return true;
+        return path.StartsWith(r + "\\", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(r + "/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Drop every skip-list entry under root and rewrite the file so the removal survives a restart.</summary>
+    public int RemoveUnder(string root)
+    {
+        lock (_lock)
+        {
+            var drop = _map.Keys.Where(p => PathIsUnderRoot(p, root)).ToList();
+            if (drop.Count == 0) return 0;
+            foreach (var k in drop) _map.Remove(k);
+            try
+            {
+                if (_map.Count == 0)
+                {
+                    try { File.Delete(AppPaths.SkipList); } catch { /* ignore */ }
+                }
+                else Compact();
+            }
+            catch (Exception ex) { Log.Write($"Skip list purge failed for {root}: {ex.Message}"); }
+            return drop.Count;
+        }
+    }
+
     public void Clear()
     {
         lock (_lock)

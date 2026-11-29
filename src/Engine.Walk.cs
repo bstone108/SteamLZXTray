@@ -116,17 +116,16 @@ internal sealed partial class Engine
     /// </summary>
     private bool ProcessExcludedFile(WalkCtx ctx, string full, string rel, in FileEntry e)
     {
-        if (FileOps.IsWofCompressed(e))
+        if (!IsNonWofReparseFile(e))
         {
             if (!WaitUnlessPaused()) return false;
             if (!LibraryDiscovery.IsUnitExcluded(Settings, ctx.Unit))
                 return ProcessFile(ctx, full, rel, e);
             lock (_lock) { _curFile = rel; _state.RunFilesProcessed++; }
             EnterDecompressPriority();
-            DecompressResult r;
             try
             {
-                r = FileOps.DecompressWof(full, out string detail);
+                var r = FileOps.DecompressWof(full, out string detail);
                 _monitor.AddAttributedIo(e.Size);
                 if (r is DecompressResult.InUse or DecompressResult.Retryable)
                     ctx.InUse.Add((full, rel, e.Size));
@@ -144,8 +143,8 @@ internal sealed partial class Engine
     /// <summary>Same guard when we only have a path (in-use retry). Returns false if the walk must stop.</summary>
     private bool HandleExcludedQueueFile(WorkUnit u, string full, string rel, FileEntry? entry)
     {
-        bool wof = entry != null ? FileOps.IsWofCompressed(entry.Value) : FileIsWofCompressed(full);
-        if (wof)
+        bool skip = entry != null ? IsNonWofReparseFile(entry.Value) : false;
+        if (!skip)
         {
             if (!WaitUnlessPaused()) return false;
             if (!LibraryDiscovery.IsUnitExcluded(Settings, u)) return true;

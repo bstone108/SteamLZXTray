@@ -16,21 +16,27 @@ internal sealed partial class Engine
             libs = _libraries.ToList();
         }
         var items = LibraryDiscovery.ListInstalledExcludable(libs, settings);
-        foreach (var item in items)
-            item.Excluded = settings.IsGameExcluded(item.Key);
+        lock (_lock)
+        {
+            foreach (var item in items)
+            {
+                item.Excluded = settings.IsGameExcluded(item.Key);
+                item.Pending = _state.IsDecompressPending(item.Key);
+                item.Complete = _state.IsDecompressComplete(item.Key);
+            }
+        }
         return items;
     }
 
     /// <summary>
-    /// Apply an Exclusion list checkbox immediately: persist the desired state, and queue verification so the
-    /// game is decompressed (checked, top priority) or compressed (unchecked). The last click replaces
-    /// any previous queued action for that game.
+    /// Apply an Exclusion list checkbox immediately. Checking only adds the Pending flag; the decompress
+    /// tracker does the rest. Unchecking only clears that game's Pending and Complete flags (and its game-log
+    /// completion so normal passes and the watcher pick it up). It does not queue a recompress.
     /// </summary>
     public void SetGameExcluded(string key, bool excluded)
     {
         if (string.IsNullOrWhiteSpace(key)) return;
         string label = key;
-        var action = excluded ? GameListAction.Decompress : GameListAction.Compress;
         lock (_lock)
         {
             var item = LibraryDiscovery.ListInstalledExcludable(_libraries, _settings)
@@ -41,18 +47,23 @@ internal sealed partial class Engine
             {
                 if (!_settings.IsGameExcluded(key))
                     _settings.ExcludedGames.Add(key);
+                _state.SetPendingDecompress(key);
             }
             else
+            {
                 _settings.ExcludedGames.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+                _state.ClearDecompressFlags(key);
+                if (_gameLog.Remove(key)) _gameLog.Save();
+                if (_state.PendingGameListActions.Count == 0) _state.DecompressStuck = false;
+            }
 
-            _state.SetGameListAction(key, action);
             _settings.Save();
             _state.Save();
         }
         if (excluded)
-            Log.Write($"Exclusion list: {label} checked; queued to decompress immediately (takes priority over compression, not idle-gated).");
+            Log.Write($"Exclusion list: {label} checked; Pending decompress (takes priority over compression, not idle-gated).");
         else
-            Log.Write($"Exclusion list: {label} unchecked; queued to verify and compress.");
+            Log.Write($"Exclusion list: {label} unchecked; Pending and Complete flags cleared (normal passes will pick it up).");
         ThreadPool.QueueUserWorkItem(_ => RefreshLibraries());
         _wake.Set();
     }
@@ -62,28 +73,21 @@ internal sealed partial class Engine
         get { lock (_lock) return _state.GameListKeys(GameListAction.Decompress).Count > 0; }
     }
 
-    private bool HasPendingCompressVerify
-    {
-        get { lock (_lock) return _state.GameListKeys(GameListAction.Compress).Count > 0; }
-    }
-
-    private bool HasPendingGameListWork => HasPendingDecompress || HasPendingCompressVerify;
+    private bool HasPendingGameListWork => HasPendingDecompress;
 
     /// <summary>
-    /// Stop a compression walk at the next file boundary when Exclusion list work is waiting.
-    /// Decompress is always first; an unchecked game's compress-verify also preempts a regular pass.
+    /// Stop a compression walk at the next file boundary when a Pending Exclusion list decompress is waiting.
     /// </summary>
-    private bool ShouldPreemptCompression => !_applyingGameList && HasPendingGameListWork;
+    private bool ShouldPreemptCompression => !_applyingGameList && HasPendingDecompress;
 
     /// <summary>
-    /// Apply queued Exclusion list actions: every pending decompress (top priority), then compress-and-verify.
-    /// Incomplete work (in use, pause, exit) stays queued. Returns true if anything is still pending.
+    /// Apply pending Exclusion list decompress jobs (top priority). Incomplete work stays Pending.
+    /// Returns true if anything is still pending.
     /// </summary>
     private bool ProcessGameListQueue()
     {
         if (HasPendingDecompress) ProcessPendingDecompress();
-        if (!_stop && !HasPendingDecompress && HasPendingCompressVerify) ProcessPendingCompressVerify();
-        return HasPendingGameListWork;
+        return HasPendingDecompress;
     }
 
     private bool ProcessPendingDecompress()
@@ -105,7 +109,11 @@ internal sealed partial class Engine
                 if (unit == null)
                 {
                     Log.Write($"Exclusion list decompress skipped (no longer installed): {key}");
-                    ClearGameListAction(key);
+                    lock (_lock)
+                    {
+                        _state.ClearDecompressFlags(key);
+                        _state.Save();
+                    }
                     continue;
                 }
 
@@ -113,7 +121,11 @@ internal sealed partial class Engine
                 Log.Write($"Decompressing excluded game: {unit.DisplayName} ({unit.Root})");
                 bool finished = DecompressUnit(unit);
                 if (!finished) return HasPendingDecompress;
-                ClearGameListAction(key);
+                lock (_lock)
+                {
+                    _state.SetDecompressComplete(key);
+                    _state.Save();
+                }
             }
         }
         finally
@@ -123,51 +135,6 @@ internal sealed partial class Engine
             ClearStatusIfIdle();
         }
         return HasPendingDecompress;
-    }
-
-    private bool ProcessPendingCompressVerify()
-    {
-        List<string> keys;
-        lock (_lock) keys = _state.GameListKeys(GameListAction.Compress);
-        if (keys.Count == 0) return false;
-
-        _applyingGameList = true;
-        try
-        {
-            foreach (var key in keys)
-            {
-                if (_stop) return true;
-                if (HasPendingDecompress) return true; // newly checked game takes priority
-                if (!StillQueued(key, GameListAction.Compress)) continue;
-
-                var unit = ResolveGameListUnit(key);
-                if (unit == null)
-                {
-                    Log.Write($"Exclusion list compress skipped (no longer installed): {key}");
-                    ClearGameListAction(key);
-                    continue;
-                }
-
-                SetCurrentUnitStatus(unit);
-                Log.Write($"Verifying and compressing {unit.DisplayName} ({unit.Root})");
-                var result = WalkUnit(unit, resumeRel: null);
-                if (result == UnitResult.Aborted)
-                    return HasPendingGameListWork;
-                if (result == UnitResult.Completed)
-                {
-                    MarkUnitComplete(unit);
-                    ClearGameListAction(key);
-                }
-                else
-                    Log.Write($"{unit.DisplayName}: some files were in use; will retry.");
-            }
-        }
-        finally
-        {
-            _applyingGameList = false;
-            ClearStatusIfIdle();
-        }
-        return HasPendingCompressVerify;
     }
 
     private bool StillQueued(string key, GameListAction action)
@@ -236,7 +203,10 @@ internal sealed partial class Engine
         return unit;
     }
 
-    /// <summary>Walk a unit and remove WOF backing from compressed files. Returns true if the key can leave the queue.</summary>
+    /// <summary>
+    /// Walk a unit and remove WOF backing from every file (the skip list is ignored).
+    /// Returns true if the key can leave Pending (Complete). A stuck 0-file result stays Pending.
+    /// </summary>
     private bool DecompressUnit(WorkUnit u)
     {
         int removed = 0, inUse = 0, failed = 0;
@@ -252,10 +222,32 @@ internal sealed partial class Engine
             return false;
         }
         if (failed > 0)
+        {
             Log.Write($"{u.DisplayName}: decompressed {removed} file(s); {failed} failed, will retry.");
-        else
-            Log.Write($"{u.DisplayName}: decompressed {removed} file(s).");
-        return failed == 0;
+            return false;
+        }
+
+        int purged = _skip.RemoveUnder(u.Root);
+        if (purged > 0)
+            Log.Write($"Purged {purged} skip-list entries for {u.DisplayName}.");
+
+        if (removed == 0 && IsUnitLogged(u))
+        {
+            lock (_lock)
+            {
+                _state.DecompressStuck = true;
+                _state.Save();
+            }
+            Log.Write($"{u.DisplayName}: decompressed 0 file(s). Decompress stuck, reboot may fix.");
+            return false; // keep Pending so a reboot can retry
+        }
+
+        if (removed > 0)
+        {
+            lock (_lock) _state.DecompressStuck = false;
+        }
+        Log.Write($"{u.DisplayName}: decompressed {removed} file(s).");
+        return true;
     }
 
     /// <returns>False if the walk must stop before this unit is fully handled.</returns>
@@ -280,7 +272,9 @@ internal sealed partial class Engine
                 if (!DecompressDir(u, childFull, childRel, ref removed, ref inUse, ref failed)) return false;
                 continue;
             }
-            if (!FileOps.IsWofCompressed(e)) continue;
+            // Ignore the skip list and the listing's WOF tag: check or decompress every file
+            // (a file can be falsely skip-listed, or WOF may not show as a reparse tag).
+            if (IsNonWofReparseFile(e)) continue;
             if (!WaitUnlessPaused()) return false;
             if (!StillQueued(u.Key, GameListAction.Decompress)) return true;
             lock (_lock) _curFile = childRel;
@@ -343,8 +337,10 @@ internal sealed partial class Engine
         {
             int n = settings.ExcludedGames.RemoveAll(k => drop.Contains(k));
             int p = _state.PendingGameListActions.RemoveAll(x => drop.Contains(x.Key));
+            int c = _state.CompletedDecompressKeys.RemoveAll(k => drop.Contains(k));
+            if (_state.PendingGameListActions.Count == 0) _state.DecompressStuck = false;
             if (n > 0) settings.Save();
-            if (p > 0) _state.Save();
+            if (p > 0 || c > 0 || n > 0) _state.Save();
         }
         if (remove.Count > 0)
             Log.Write($"Removed {remove.Count} exclusion(s) for games or folders that are no longer installed.");
@@ -358,7 +354,7 @@ internal sealed partial class Engine
         {
             foreach (var key in keys)
             {
-                _state.SetGameListAction(key, GameListAction.Decompress);
+                _state.SetPendingDecompress(key);
                 n++;
             }
             if (n > 0) _state.Save();
@@ -366,4 +362,8 @@ internal sealed partial class Engine
         if (n > 0)
             Log.Write($"Queued {n} newly excluded game(s) to decompress immediately (takes priority over compression, not idle-gated).");
     }
+
+    /// <summary>File-level symlink/junction/etc. (known non-WOF tag). WOF and tag 0 are still checked.</summary>
+    private static bool IsNonWofReparseFile(in FileEntry e) =>
+        e.IsReparse && e.ReparseTag != 0 && e.ReparseTag != Native.IO_REPARSE_TAG_WOF;
 }

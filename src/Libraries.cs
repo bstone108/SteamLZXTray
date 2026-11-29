@@ -330,5 +330,9 @@ internal sealed class ExcludableItem
     public string VolumeRoot = "";
     public string LibraryPath = "";
     public bool Excluded;
+    /// <summary>Checked and waiting for (or mid) decompression; Exclusion list row is red.</summary>
+    public bool Pending;
+    /// <summary>Decompress job finished; Exclusion list row is green.</summary>
+    public bool Complete;
     public override string ToString() => DisplayName;
 }

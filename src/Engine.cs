@@ -48,12 +48,12 @@ internal sealed partial class Engine : IDisposable
         if (_state.ActiveRun == RunKind.None)
         {
             if (_state.PendingGameListActions.Count > 0)
-                Log.Write($"Resuming {_state.PendingGameListActions.Count} Exclusion list action(s) from the previous session.");
+                Log.Write($"Resuming {_state.PendingGameListActions.Count} pending Exclusion list decompress job(s) from the previous session.");
             return;
         }
         string queued = _state.PendingTriggerKeys.Count > 0 ? $"; {_state.PendingTriggerKeys.Count} Steam update(s) queued" : "";
         if (_state.PendingGameListActions.Count > 0)
-            queued += $"; {_state.PendingGameListActions.Count} Exclusion list action(s) queued";
+            queued += $"; {_state.PendingGameListActions.Count} pending Exclusion list decompress job(s)";
         if (!_state.HasPassStartSnapshot)
             Log.Write($"Pass in progress ({_state.ActiveRun}) found in state with no start snapshot; it will be reset from scratch with a fresh snapshot{queued}.");
         else
@@ -152,6 +152,7 @@ internal sealed partial class Engine : IDisposable
             st.PendingTriggers = _state.PendingTriggerKeys.Count;
             st.LastRunCompletedUtc = _state.LastRunCompletedUtc;
             st.NextSchedule = NextScheduleText();
+            st.DecompressStuck = _state.DecompressStuck;
             volume = _curVolume;
         }
         st.SkipListCount = _skip.Count;

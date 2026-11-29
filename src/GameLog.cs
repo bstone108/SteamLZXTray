@@ -18,6 +18,14 @@ internal sealed class GameLog
     }
 
     public void Save() => AtomicJson.Save(AppPaths.GameLog, this);
+
+    /// <summary>Forget that this game or folder was marked compression-complete, so a later pass will walk it again.</summary>
+    public bool Remove(string key)
+    {
+        bool steam = Steam.Remove(key);
+        bool folder = Folders.Remove(key);
+        return steam || folder;
+    }
 }
 
 internal sealed class GameLogEntry
