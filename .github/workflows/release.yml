@@ -50,7 +50,7 @@ jobs:
           Write-Host "SC ProductVersion=$($pv.ProductVersion) FileVersion=$($pv.FileVersion) Comments=$($pv.Comments)"
 
           dotnet publish src/SteamLZXTray.csproj -c Release -r win-x64 --self-contained false `
-            -p:PublishSingleFile=true -p:AppFlavor=framework -p:AppVersion=$ver -o publish-framework
+            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:AppFlavor=framework -p:AppVersion=$ver -o publish-framework
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path publish-framework/SteamLZXTray.exe)) { throw "framework SteamLZXTray.exe not produced" }
           $fv = (Get-Item publish-framework/SteamLZXTray.exe).VersionInfo

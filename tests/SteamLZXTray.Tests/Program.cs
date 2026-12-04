@@ -44,6 +44,7 @@ var tests = new (string Name, Action Body)[]
     ("Update handoff: auto-install turned off while the window is open -> abandoned, never paused", HandoffAbandonedWhenAutoOff),
     ("Update handoff: app exit while waiting for the file cancels without resuming", HandoffCancelledOnExit),
     ("Update handoff: a higher version replaces the pending one until the launch is committed", HandoffReplaceKeepsHigher),
+    ("Live Steam-update watcher: queue a changed fully-installed game even during a pass; skip unchanged, updating, excluded, or already queued", SteamUpdateQueueRules),
     ("Manual launch policy: newer stages, same shows, older never goes backwards (pending counts)", LaunchPolicyRules),
     ("Manual launch policy: same or higher version of the other flavor may switch; never downgrade", LaunchPolicyFlavorSwitch),
     ("Release assets: SHA256SUMS lookup by flavor filename; local sums always name SteamLZXTray.exe", ReleaseAssetSums),
@@ -817,6 +818,29 @@ static void HandoffReplaceKeepsHigher()
     Check(launched[0] == "v2099.01.01.02", "the higher version is launched, got " + launched[0]);
     Check(h.Committed && !h.TryReplace(new StagedUpdate("v2099.01.01.03", Path.GetTempPath()), true), "no replace once committed");
     cts.Cancel();
+}
+
+
+static void SteamUpdateQueueRules()
+{
+    const int installed = SteamGameState.FullyInstalled; // 4
+    const int updating = 1026;
+
+    // The decision does not take "a pass is in progress": live watching stays on and queues during a pass too.
+    Check(SteamUpdateQueue.ShouldQueue(installed, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "changed, fully installed, not excluded -> queue (including during a pass)");
+    Check(!SteamUpdateQueue.ShouldQueue(installed, knownSame: true, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "same as last-known state -> not queued");
+    Check(!SteamUpdateQueue.ShouldQueue(updating, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "still updating (StateFlags != 4) -> wait for a later write");
+    Check(!SteamUpdateQueue.ShouldQueue(installed, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: true, alreadyPending: false),
+        "excluded -> not queued");
+    Check(!SteamUpdateQueue.ShouldQueue(installed, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: true),
+        "already on the pending-trigger queue -> not queued again");
+    Check(!SteamUpdateQueue.ShouldQueue(installed, knownSame: false, hasLastKnownBaseline: false, gameLogBuildMatches: true, excluded: false, alreadyPending: false),
+        "no last-known baseline, game-log buildid already matches -> not queued (legacy first-run behavior)");
+    Check(SteamUpdateQueue.ShouldQueue(installed, knownSame: false, hasLastKnownBaseline: false, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "no last-known baseline and no matching game-log buildid -> queue");
 }
 
 static void LaunchPolicyRules()

@@ -34,7 +34,9 @@
     <Description>flavor=$(AppFlavor)</Description>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- Single-file compression is only supported for self-contained publishes. -->
+    <EnableCompressionInSingleFile Condition="'$(SelfContained)' == 'false'">false</EnableCompressionInSingleFile>
+    <EnableCompressionInSingleFile Condition="'$(EnableCompressionInSingleFile)' == ''">true</EnableCompressionInSingleFile>
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>embedded</DebugType>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>

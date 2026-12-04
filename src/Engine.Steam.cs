@@ -44,8 +44,6 @@ internal sealed partial class Engine
         {
             DisposeWatchers();
             if (!enabled) return;
-            // Live watching stays off during a pass; a full ACF scan runs at the end before watchers come back on.
-            if (PassActive) return;
             foreach (var lib in libs.Where(l => l.Kind == LibraryKind.Steam && l.Supported && Directory.Exists(l.SteamAppsDir)))
             {
                 try
@@ -66,16 +64,6 @@ internal sealed partial class Engine
                 catch (Exception ex) { Log.Write($"Cannot watch {lib.SteamAppsDir}: {ex.Message}"); }
             }
             Log.Write($"Watching {_watchers.Count} steamapps folder(s) for Steam updates.");
-        }
-    }
-
-    private void StopWatchers()
-    {
-        lock (_watchers)
-        {
-            if (_watchers.Count == 0) return;
-            DisposeWatchers();
-            Log.Write("Steam update watchers paused until this pass ends.");
         }
     }
 
@@ -137,19 +125,18 @@ internal sealed partial class Engine
         var now = SteamGameState.FromAcf(acf);
         lock (_lock)
         {
-            // Leftover events after a pass starts are left for the end-of-pass full scan.
-            if (_state.ActiveRun != RunKind.None) return false;
-
             bool seeded = _state.HasLastKnownSteamState;
             bool knownSame = seeded && _state.LastKnownSteamState.TryGetValue(key, out var prev) && prev.SameAs(now);
             if (seeded) _state.LastKnownSteamState[key] = now;
 
-            bool queue = acf.StateFlags == SteamGameState.FullyInstalled // still updating: a later write will trigger again
-                         && !knownSame
-                         // No last-known baseline yet: fall back to the game-log buildid (legacy watcher behavior).
-                         && !(!seeded && _gameLog.Steam.TryGetValue(key, out var logged) && logged.BuildId == acf.BuildId)
-                         && !_settings.IsGameExcluded(key)
-                         && !_state.PendingTriggerKeys.Contains(key, StringComparer.OrdinalIgnoreCase);
+            bool logMatches = !seeded && _gameLog.Steam.TryGetValue(key, out var logged) && logged.BuildId == acf.BuildId;
+            bool queue = SteamUpdateQueue.ShouldQueue(
+                acf.StateFlags,
+                knownSame,
+                seeded,
+                logMatches,
+                _settings.IsGameExcluded(key),
+                _state.PendingTriggerKeys.Contains(key, StringComparer.OrdinalIgnoreCase));
             if (queue) _state.PendingTriggerKeys.Add(key);
             _state.Save();
             return queue;
@@ -168,7 +155,7 @@ internal sealed partial class Engine
     }
 
     /// <summary>
-    /// After a finished pass, full scan of every ACF before live watching is turned back on.
+    /// After a finished pass, full scan of every ACF (a backup; live watching stays on during the pass).
     /// Compares against the pass-start snapshot and last known state, and queues any fully
     /// installed game that changed or is new. Still-updating games (StateFlags != 4) are
     /// left for the live watcher to pick up when they finish.
@@ -205,8 +192,8 @@ internal sealed partial class Engine
     }
 
     /// <summary>
-    /// Full ACF scan against last known state (startup, watcher buffer overflow, watching turned on, or right after
-    /// watchers come back on at the end of a pass). Skipped when a pass is in progress; the end-of-pass scan covers that.
+    /// Full ACF scan against last known state (startup, watcher buffer overflow, watching turned on, or the
+    /// post-pass re-check). Skipped when a pass is in progress; the end-of-pass scan covers that.
     /// The first run with no baseline records current state without queueing every game.
     /// </summary>
     /// <param name="quietIfUnchanged">Skip the "none changed" log line (used for the post-pass re-check).</param>

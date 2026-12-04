@@ -212,8 +212,6 @@ internal sealed partial class Engine
         if (!_state.HasPassStartSnapshot)
             RestartPassWithoutSnapshot();
 
-        StopWatchers();
-
         var settings = Settings;
         var libs = LibraryDiscovery.Discover(settings);
         var units = LibraryDiscovery.BuildUnits(libs);
@@ -322,10 +320,9 @@ internal sealed partial class Engine
         ScanAfterPass();
 
         FinishPass(kind);
-        // Refresh completion counts for the UI; this also turns live watching back on.
+        // Refresh completion counts for the UI (watchers stay on during the pass and are re-bound here).
         RefreshLibraries();
-        // Re-check ACFs once watchers are live, so a game that changed between the end-of-pass scan and
-        // the watchers coming back on is not missed. Logs only when something is queued.
+        // Re-check ACFs after the end-of-pass scan. Logs only when something is queued.
         RunGuarded("Post-pass ACF scan", () => ScanSteamManifests("Post-pass", quietIfUnchanged: true));
     }
 
