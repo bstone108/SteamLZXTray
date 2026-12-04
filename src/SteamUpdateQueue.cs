@@ -1,9 +1,10 @@
 namespace SteamLZXTray;
 
 /// <summary>
-/// Whether a live Steam-manifest watcher hit should be added to the pending-trigger queue.
-/// Live watching stays on whenever the setting is on, including during a pass: a pass being in progress is not a
-/// reason to ignore the hit. The end-of-pass full ACF scan still runs as a backup.
+/// Detects Steam-manifest changes that should be added to the pending-trigger queue (live watcher hits,
+/// the startup ACF scan, and the end-of-pass scan). Detection only queues; it never writes the cached ACF
+/// baseline. That cache is updated only after a game is processed through the normal compress path.
+/// Live watching stays on whenever the setting is on, including during a pass.
 /// </summary>
 internal static class SteamUpdateQueue
 {
@@ -30,4 +31,60 @@ internal static class SteamUpdateQueue
             && !excluded
             && !alreadyPending;
     }
+
+    public sealed record Detection(string Key, SteamGameState State, string Why);
+
+    /// <summary>
+    /// Fully installed games that are new or changed versus the pass-start snapshot (when given) or the
+    /// cached last-known state (when given). The snapshot and cache are read-only: this method does not write them.
+    /// </summary>
+    public static List<Detection> DetectChanges(
+        Dictionary<string, SteamGameState> current,
+        Dictionary<string, SteamGameState>? passSnapshot,
+        Dictionary<string, SteamGameState>? lastKnown,
+        Func<string, bool> excluded,
+        ICollection<string> alreadyPending)
+    {
+        var pending = alreadyPending as HashSet<string> ?? alreadyPending.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var found = new List<Detection>();
+        foreach (var (key, now) in current)
+        {
+            if (now.StateFlags != SteamGameState.FullyInstalled) continue; // still updating; the watcher will queue when it finishes
+            string? why = null;
+            if (passSnapshot != null)
+            {
+                if (!passSnapshot.TryGetValue(key, out var snap)) why = "installed during the pass";
+                else if (!snap.SameAs(now)) why = "changed during the pass";
+            }
+            if (why == null && lastKnown != null)
+            {
+                if (!lastKnown.TryGetValue(key, out var prev)) why = "new";
+                else if (!prev.SameAs(now)) why = "changed since last known state";
+            }
+            if (why == null) continue;
+            if (excluded(key)) continue;
+            if (pending.Contains(key)) continue;
+            found.Add(new Detection(key, now, why));
+        }
+        return found;
+    }
+
+    /// <summary>True when two cached ACF baselines have the same keys and fingerprints (and names).</summary>
+    public static bool SameCache(Dictionary<string, SteamGameState> a, Dictionary<string, SteamGameState> b)
+    {
+        if (a.Count != b.Count) return false;
+        foreach (var (key, left) in a)
+        {
+            if (!b.TryGetValue(key, out var right)) return false;
+            if (!left.SameAs(right) || left.Name != right.Name) return false;
+        }
+        return true;
+    }
+
+    public static Dictionary<string, SteamGameState> CloneCache(Dictionary<string, SteamGameState> cache) =>
+        new(cache, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Record one game's ACF fingerprint after it was processed through the normal compress path.</summary>
+    public static void RecordProcessed(Dictionary<string, SteamGameState> cache, string key, SteamGameState now) =>
+        cache[key] = now;
 }

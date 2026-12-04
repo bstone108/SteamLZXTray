@@ -439,6 +439,7 @@ internal sealed partial class Engine
                 if (!IsCompletedForDisplay(u)) BumpCompleted(u);
                 _gameLog.Steam[u.Key] = new GameLogEntry { Name = u.DisplayName, BuildId = now.BuildId, Library = u.Library.Path, CompletedUtc = DateTime.UtcNow };
                 _gameLog.Save();
+                RecordProcessedSteamState(u.Key, SteamGameState.FromAcf(now));
             }
         }
         else

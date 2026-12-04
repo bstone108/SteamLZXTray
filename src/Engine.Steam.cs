@@ -6,7 +6,7 @@ internal sealed partial class Engine
     private readonly List<FileSystemWatcher> _watchers = new();
     private readonly HashSet<string> _debounce = new(StringComparer.OrdinalIgnoreCase);
     private readonly System.Threading.Timer _debounceTimer;
-    /// <summary>Serializes everything that reads and rewrites the last-known ACF state (watcher batches and full scans).</summary>
+    /// <summary>Serializes watcher batches and full ACF scans so they do not overlap.</summary>
     private readonly object _scanLock = new();
 
     private bool PassActive { get { lock (_lock) return _state.ActiveRun != RunKind.None; } }
@@ -119,7 +119,7 @@ internal sealed partial class Engine
         if (queued) _wake.Set();
     }
 
-    /// <summary>Records the game's new ACF state and queues it if it is fully installed and changed. Returns true if queued.</summary>
+    /// <summary>Queues the game if it is fully installed and changed. Does not write the cached ACF baseline.</summary>
     private bool TryQueueWatcherHit(string key, AcfInfo acf)
     {
         var now = SteamGameState.FromAcf(acf);
@@ -127,8 +127,6 @@ internal sealed partial class Engine
         {
             bool seeded = _state.HasLastKnownSteamState;
             bool knownSame = seeded && _state.LastKnownSteamState.TryGetValue(key, out var prev) && prev.SameAs(now);
-            if (seeded) _state.LastKnownSteamState[key] = now;
-
             bool logMatches = !seeded && _gameLog.Steam.TryGetValue(key, out var logged) && logged.BuildId == acf.BuildId;
             bool queue = SteamUpdateQueue.ShouldQueue(
                 acf.StateFlags,
@@ -137,9 +135,10 @@ internal sealed partial class Engine
                 logMatches,
                 _settings.IsGameExcluded(key),
                 _state.PendingTriggerKeys.Contains(key, StringComparer.OrdinalIgnoreCase));
-            if (queue) _state.PendingTriggerKeys.Add(key);
+            if (!queue) return false;
+            _state.PendingTriggerKeys.Add(key);
             _state.Save();
-            return queue;
+            return true;
         }
     }
 
@@ -157,8 +156,8 @@ internal sealed partial class Engine
     /// <summary>
     /// After a finished pass, full scan of every ACF (a backup; live watching stays on during the pass).
     /// Compares against the pass-start snapshot and last known state, and queues any fully
-    /// installed game that changed or is new. Still-updating games (StateFlags != 4) are
-    /// left for the live watcher to pick up when they finish.
+    /// installed game that changed or is new. Queuing does not write the cached ACF baseline.
+    /// Still-updating games (StateFlags != 4) are left for the live watcher to pick up when they finish.
     /// </summary>
     private void ScanAfterPass()
     {
@@ -178,12 +177,10 @@ internal sealed partial class Engine
             if (!Settings.WatchSteamUpdates)
             {
                 Log.Write("End-of-pass ACF scan skipped (Watch for Steam updates is off).");
-                RememberSteamState(current);
                 return;
             }
 
             var queued = QueueChangedGames(current, start, known, "End-of-pass scan");
-            RememberSteamState(current);
             if (queued.Count > 0)
                 Log.Write($"End-of-pass ACF scan: {queued.Count} game(s) queued for another pass: {string.Join(", ", queued)}.");
             else
@@ -194,7 +191,7 @@ internal sealed partial class Engine
     /// <summary>
     /// Full ACF scan against last known state and, when a pass-start snapshot exists, against that too (the same
     /// compare as the end-of-pass scan). Used at startup, on a watcher buffer overflow, when watching is turned on,
-    /// and as the post-pass re-check. The first run with no baseline records current state without queueing every game.
+    /// and as the post-pass re-check. Queuing does not write the cached ACF baseline. The first run with no baseline records current state without queueing every game.
     /// </summary>
     /// <param name="quietIfUnchanged">Skip the "none changed" log line (used for the post-pass re-check).</param>
     /// <param name="allowDuringPass">
@@ -233,15 +230,16 @@ internal sealed partial class Engine
                     : null;
             }
 
-            if (known == null && start == null)
+            if (known == null)
             {
+                // First run only: seed the baseline so every installed game is not queued. Detections after this
+                // never write the cache; it is updated when a game is processed through the normal compress path.
                 RememberSteamState(current);
                 Log.Write($"{reason} ACF scan: recorded {current.Count} game(s) as last known state (no prior baseline).");
                 return;
             }
 
             var queued = QueueChangedGames(current, start, known, reason + " scan");
-            RememberSteamState(current);
             if (queued.Count > 0)
             {
                 Log.Write($"{reason} ACF scan: {queued.Count} game(s) queued: {string.Join(", ", queued)}.");
@@ -262,30 +260,20 @@ internal sealed partial class Engine
         Dictionary<string, SteamGameState>? lastKnown,
         string logPrefix)
     {
+        // lastKnown / passSnapshot are read-only here: queuing a detection must not write the cached ACF baseline.
+        List<string> already;
+        lock (_lock) already = _state.PendingTriggerKeys.ToList();
+        var found = SteamUpdateQueue.DetectChanges(current, passSnapshot, lastKnown, Settings.IsGameExcluded, already);
         var queued = new List<string>();
-        foreach (var (key, now) in current)
+        foreach (var hit in found)
         {
-            if (now.StateFlags != SteamGameState.FullyInstalled) continue; // still updating; the watcher will queue when it finishes
-            string? why = null;
-            if (passSnapshot != null)
-            {
-                if (!passSnapshot.TryGetValue(key, out var snap)) why = "installed during the pass";
-                else if (!snap.SameAs(now)) why = "changed during the pass";
-            }
-            if (why == null && lastKnown != null)
-            {
-                if (!lastKnown.TryGetValue(key, out var prev)) why = "new";
-                else if (!prev.SameAs(now)) why = "changed since last known state";
-            }
-            if (why == null) continue;
-            if (Settings.IsGameExcluded(key)) continue;
             lock (_lock)
             {
-                if (_state.PendingTriggerKeys.Contains(key, StringComparer.OrdinalIgnoreCase)) continue;
-                _state.PendingTriggerKeys.Add(key);
+                if (_state.PendingTriggerKeys.Contains(hit.Key, StringComparer.OrdinalIgnoreCase)) continue;
+                _state.PendingTriggerKeys.Add(hit.Key);
             }
-            string label = string.IsNullOrEmpty(now.Name) ? key : now.Name;
-            Log.Write($"{logPrefix}: {label} (build {now.BuildId}) {why}; queued.");
+            string label = string.IsNullOrEmpty(hit.State.Name) ? hit.Key : hit.State.Name;
+            Log.Write($"{logPrefix}: {label} (build {hit.State.BuildId}) {hit.Why}; queued.");
             queued.Add(label);
         }
         if (queued.Count > 0)
@@ -293,6 +281,7 @@ internal sealed partial class Engine
         return queued;
     }
 
+    /// <summary>First-run baseline only. Later detections must not call this; use <see cref="RecordProcessedSteamState"/> after a compress walk.</summary>
     private void RememberSteamState(Dictionary<string, SteamGameState> current)
     {
         lock (_lock)
@@ -301,5 +290,13 @@ internal sealed partial class Engine
             _state.HasLastKnownSteamState = true;
             _state.Save();
         }
+    }
+
+    /// <summary>Update the cached ACF fingerprint for one game after it was walked and marked complete.</summary>
+    private void RecordProcessedSteamState(string key, SteamGameState now)
+    {
+        SteamUpdateQueue.RecordProcessed(_state.LastKnownSteamState, key, now);
+        _state.HasLastKnownSteamState = true;
+        _state.Save();
     }
 }

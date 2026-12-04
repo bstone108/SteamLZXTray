@@ -45,6 +45,7 @@ var tests = new (string Name, Action Body)[]
     ("Update handoff: app exit while waiting for the file cancels without resuming", HandoffCancelledOnExit),
     ("Update handoff: a higher version replaces the pending one until the launch is committed", HandoffReplaceKeepsHigher),
     ("Live Steam-update watcher: queue a changed fully-installed game even during a pass; skip unchanged, updating, excluded, or already queued", SteamUpdateQueueRules),
+    ("ACF cache: startup and watcher queuing leave last-known state unchanged; it updates only after the game is processed", SteamAcfCacheOnlyAfterProcessing),
     ("Manual launch policy: newer stages, same shows, older never goes backwards (pending counts)", LaunchPolicyRules),
     ("Manual launch policy: same or higher version of the other flavor may switch; never downgrade", LaunchPolicyFlavorSwitch),
     ("Release assets: SHA256SUMS lookup by flavor filename; local sums always name SteamLZXTray.exe", ReleaseAssetSums),
@@ -841,6 +842,59 @@ static void SteamUpdateQueueRules()
         "no last-known baseline, game-log buildid already matches -> not queued (legacy first-run behavior)");
     Check(SteamUpdateQueue.ShouldQueue(installed, knownSame: false, hasLastKnownBaseline: false, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
         "no last-known baseline and no matching game-log buildid -> queue");
+}
+
+static void SteamAcfCacheOnlyAfterProcessing()
+{
+    static SteamGameState Game(string name, string build, string updated = "100", string size = "5", int flags = SteamGameState.FullyInstalled) =>
+        new() { Name = name, BuildId = build, LastUpdated = updated, SizeOnDisk = size, StateFlags = flags };
+
+    const string dota = @"D:\SteamLibrary|570";
+    const string cs2 = @"D:\SteamLibrary|730";
+    const string tf2 = @"D:\SteamLibrary|440";
+
+    var lastKnown = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [dota] = Game("Dota 2", "1"),
+        [cs2] = Game("CS2", "10"),
+    };
+    var before = SteamUpdateQueue.CloneCache(lastKnown);
+    var current = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [dota] = Game("Dota 2", "2", "200", "9"),
+        [cs2] = Game("CS2", "10"),
+        [tf2] = Game("TF2", "3"),
+    };
+
+    var found = SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, Array.Empty<string>());
+    Check(found.Count == 2
+          && found.Exists(d => d.Key == dota && d.Why == "changed since last known state")
+          && found.Exists(d => d.Key == tf2 && d.Why == "new"),
+        "startup/scan detections are queued");
+    Check(SteamUpdateQueue.SameCache(before, lastKnown), "startup/scan queuing leaves the cached ACF state unchanged");
+
+    bool knownSame = lastKnown.TryGetValue(dota, out var prev) && prev.SameAs(current[dota]);
+    Check(!knownSame && SteamUpdateQueue.ShouldQueue(SteamGameState.FullyInstalled, knownSame, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "watcher hit on a changed game is queued");
+    Check(SteamUpdateQueue.SameCache(before, lastKnown), "watcher queuing leaves the cached ACF state unchanged");
+
+    SteamUpdateQueue.RecordProcessed(lastKnown, dota, current[dota]);
+    Check(lastKnown[dota].SameAs(current[dota]) && lastKnown[dota].BuildId == "2", "a queued game's cached ACF state updates only after processing");
+    Check(lastKnown[cs2].BuildId == "10" && lastKnown[cs2].SameAs(before[cs2]), "other games in the cache are left alone");
+    Check(!lastKnown.ContainsKey(tf2), "a queued but not-yet-processed game is not written into the cache");
+    Check(!SteamUpdateQueue.SameCache(before, lastKnown), "the cache differs from the pre-process snapshot only after processing");
+
+    var still = SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, Array.Empty<string>());
+    Check(still.TrueForAll(d => d.Key != dota) && still.Exists(d => d.Key == tf2),
+        "after processing, that game is no longer seen as changed; the unprocessed new game still is");
+
+    var snap = SteamUpdateQueue.CloneCache(before);
+    var snapBefore = SteamUpdateQueue.CloneCache(snap);
+    var lastKnownForMid = SteamUpdateQueue.CloneCache(before);
+    var mid = SteamUpdateQueue.DetectChanges(current, snap, lastKnownForMid, _ => false, Array.Empty<string>());
+    Check(mid.Exists(d => d.Key == dota && d.Why == "changed during the pass"), "pass-start compare still queues");
+    Check(SteamUpdateQueue.SameCache(snapBefore, snap) && SteamUpdateQueue.SameCache(before, lastKnownForMid),
+        "pass-start compare does not write the snapshot or last-known cache");
 }
 
 static void LaunchPolicyRules()
