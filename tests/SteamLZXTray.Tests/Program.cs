@@ -1191,8 +1191,13 @@ static void ReleaseAssetSums()
         && Flavors.Parse("flavor=noframework; other") == AppFlavor.Framework, "flavor stamps, including Comments-style flavor=");
     Check(Flavors.EveryReleaseExes.SequenceEqual(new[]
     {
-        "SteamLZXTray.exe", "SteamLZXTray-withframework.exe", "SteamLZXTray-noframework.exe", "SteamLZXTray-framework.exe",
-    }), "every release ships the installer, both current flavor names, and the legacy noframework name");
+        "SteamLZXTray.exe", "SteamLZXTray-withframework.exe", "SteamLZXTray-noframework.exe",
+    }), "every release ships the installer and both current flavor names, not a retired framework.exe alias");
+    string withExtra = sums.TrimEnd() + "\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  SteamLZXTray-framework.exe\n";
+    Check(Flavors.HashOf(withExtra, "SteamLZXTray-noframework.exe") == "1111222233334444555566667777888811112222333344445555666677778888"
+        && Flavors.HashOf(withExtra, "SteamLZXTray.exe") == "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+        && Flavors.HashOf(withExtra, "SteamLZXTray-framework.exe") == "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "a SHA256SUMS line for a file that is not on the release is ignored when looking up a present file");
 }
 
 static void ReleaseAssetNameFallbackAndFlavorAlias()
@@ -1212,9 +1217,9 @@ static void ReleaseAssetNameFallbackAndFlavorAlias()
     Check(Flavors.PickReleaseExe(AppFlavor.SelfContained, new[] { "SteamLZXTray.exe", "SHA256SUMS.txt", "SteamLZXTray-noframework.exe" }) == null,
         "self-contained does not treat the installer as its update");
     Check(Flavors.PickReleaseExe(AppFlavor.Framework, new[] { "SteamLZXTray.exe", "SteamLZXTray-framework.exe", "SteamLZXTray-noframework.exe" })
-        == "SteamLZXTray-noframework.exe", "with both names present, the noframework name is preferred");
-    Check(Flavors.PickReleaseExe(AppFlavor.Framework, new[] { "SteamLZXTray.exe", "SteamLZXTray-framework.exe", "SHA256SUMS.txt" })
-        == "SteamLZXTray-framework.exe", "if only the old name is on the release, the updater falls back to it");
+        == "SteamLZXTray-noframework.exe", "with both names present, only the noframework name is a flavor asset");
+    Check(Flavors.PickReleaseExe(AppFlavor.Framework, new[] { "SteamLZXTray.exe", "SteamLZXTray-framework.exe", "SHA256SUMS.txt" }) == null,
+        "the updater does not look up the retired SteamLZXTray-framework.exe asset name");
     Check(Flavors.PickReleaseExe(AppFlavor.Framework, new[] { "SteamLZXTray.exe", "SteamLZXTray-noframework.exe" })
         == "SteamLZXTray-noframework.exe", "the updater finds the new name");
     Check(Flavors.PickReleaseExe(AppFlavor.Framework, new[] { "SteamLZXTray.exe", "SHA256SUMS.txt" }) == null,
@@ -1227,8 +1232,8 @@ static void ReleaseAssetNameFallbackAndFlavorAlias()
         "a release that only has the new name has no old-name hash");
     Check(Flavors.ReleaseExeNames(AppFlavor.SelfContained).SequenceEqual(new[] { "SteamLZXTray-withframework.exe" }),
         "app updater lookup for withframework is only that name, never the installer");
-    Check(Flavors.ReleaseExeNames(AppFlavor.Framework).SequenceEqual(new[] { "SteamLZXTray-noframework.exe", "SteamLZXTray-framework.exe" }),
-        "noframework lookup is the new name, then the legacy name");
+    Check(Flavors.ReleaseExeNames(AppFlavor.Framework).SequenceEqual(new[] { "SteamLZXTray-noframework.exe" }),
+        "noframework lookup is only the current name");
 
     Check(Flavors.Format(AppFlavor.Framework) == "noframework", "this build writes the noframework stamp");
     Check(Flavors.Format(AppFlavor.SelfContained) == "withframework", "this build writes the withframework stamp");
@@ -1328,7 +1333,7 @@ static void ReleaseCrawlRules()
     {
         TestRelease("v2026.12.03.07", false, false, inst, old, sums),
     }, v20, fw);
-    Check(pick != null && pick.ExeName == old, "noframework crawl accepts the legacy framework asset name");
+    Check(pick != null && pick.ExeName == inst, "noframework no longer treats the retired framework.exe name as its flavor asset; falls back to the installer");
 
     pick = ReleaseCrawl.Pick(new[]
     {
@@ -1386,13 +1391,12 @@ static void SharedAssetNamesAndInstallerFallback()
     Check(fromTxt["InstallerExe"] == AssetNames.InstallerExe
         && fromTxt["WithFrameworkExe"] == AssetNames.WithFrameworkExe
         && fromTxt["FrameworkExe"] == AssetNames.FrameworkExe
-        && fromTxt["LegacyFrameworkExe"] == AssetNames.LegacyFrameworkExe
-        && fromTxt["SumsName"] == AssetNames.SumsName,
-        "generated C# AssetNames matches src/AssetNames.txt");
+        && fromTxt["SumsName"] == AssetNames.SumsName
+        && !fromTxt.ContainsKey("LegacyFrameworkExe"),
+        "generated C# AssetNames matches src/AssetNames.txt and does not include a retired framework.exe alias");
     Check(Flavors.InstallerExe == AssetNames.InstallerExe
         && Flavors.WithFrameworkExe == AssetNames.WithFrameworkExe
-        && Flavors.FrameworkExe == AssetNames.FrameworkExe
-        && Flavors.LegacyFrameworkExe == AssetNames.LegacyFrameworkExe,
+        && Flavors.FrameworkExe == AssetNames.FrameworkExe,
         "Flavors aliases the shared names, so a rename in AssetNames.txt updates the app updater");
     string header = File.ReadAllText(hPath);
     foreach (var kv in fromTxt)

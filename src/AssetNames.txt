@@ -5,5 +5,4 @@
 InstallerExe=SteamLZXTray.exe
 WithFrameworkExe=SteamLZXTray-withframework.exe
 FrameworkExe=SteamLZXTray-noframework.exe
-LegacyFrameworkExe=SteamLZXTray-framework.exe
 SumsName=SHA256SUMS.txt

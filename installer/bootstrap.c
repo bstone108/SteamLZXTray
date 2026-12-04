@@ -42,7 +42,6 @@
 #define INSTALLER    SLZX_InstallerExe
 #define WITH_EXE     SLZX_WithFrameworkExe
 #define NO_EXE       SLZX_FrameworkExe
-#define LEGACY_NO    SLZX_LegacyFrameworkExe
 #define SUMS_NAME    SLZX_SumsName
 #define API_URL      L"https://api.github.com/repos/bstone108/SteamLZXTray/releases?per_page=100"
 #define WM_APP_STATUS (WM_APP + 1)
@@ -884,7 +883,7 @@ static int has_sums(const release_t *r)
 
 static const char *pick_flavor_name(const release_t *r, int lite)
 {
-    static const char *lite_names[] = { NO_EXE, LEGACY_NO, NULL };
+    static const char *lite_names[] = { NO_EXE, NULL };
     static const char *full_names[] = { WITH_EXE, NULL };
     const char **want = lite ? lite_names : full_names;
     for (int w = 0; want[w]; w++)

@@ -40,20 +40,15 @@ internal static class Flavors
     public const string SelfContainedExe = InstallerExe;
     /// <summary>The noframework release exe (needs the .NET 8 Desktop Runtime). Default update target for that flavor.</summary>
     public const string FrameworkExe = AssetNames.FrameworkExe;
-    /// <summary>
-    /// Asset name used by 2026.12.03.01–.04; accepted as an alias of <see cref="FrameworkExe"/>. Those builds look
-    /// this name up on /releases/latest only, so every release still publishes it as a byte-identical copy of the
-    /// noframework exe.
-    /// </summary>
-    public const string LegacyFrameworkExe = AssetNames.LegacyFrameworkExe;
 
     /// <summary>
     /// Exe assets published on every release: the installer (for old self-contained /latest lookups and for people who
-    /// do not know which flavor they need), both current flavor names, and the legacy noframework name.
+    /// do not know which flavor they need) and both current flavor names. The old SteamLZXTray-framework.exe name is
+    /// not published.
     /// </summary>
     public static IReadOnlyList<string> EveryReleaseExes { get; } = new[]
     {
-        InstallerExe, WithFrameworkExe, FrameworkExe, LegacyFrameworkExe,
+        InstallerExe, WithFrameworkExe, FrameworkExe,
     };
 
     public static string Format(AppFlavor flavor) => flavor == AppFlavor.Framework ? FrameworkToken : SelfContainedToken;
@@ -95,10 +90,10 @@ internal static class Flavors
     public static string ReleaseExeName(AppFlavor flavor) =>
         flavor == AppFlavor.Framework ? FrameworkExe : WithFrameworkExe;
 
-    /// <summary>Asset names to look up for this flavor, preferred first, then legacy aliases. Does not include the installer.</summary>
+    /// <summary>Asset names to look up for this flavor. Does not include the installer or retired asset names.</summary>
     public static IReadOnlyList<string> ReleaseExeNames(AppFlavor flavor) =>
         flavor == AppFlavor.Framework
-            ? new[] { FrameworkExe, LegacyFrameworkExe }
+            ? new[] { FrameworkExe }
             : new[] { WithFrameworkExe };
 
     /// <summary>First of this flavor's asset names present in <paramref name="availableNames"/>, or null. Never returns the installer.</summary>
@@ -111,7 +106,7 @@ internal static class Flavors
         return null;
     }
 
-    /// <summary>The SHA256 of <paramref name="fileName"/> in a SHA256SUMS file, or null if that name is not listed.</summary>
+    /// <summary>The SHA256 of <paramref name="fileName"/> in a SHA256SUMS file, or null if that name is not listed. Extra lines for other (even missing) files are ignored.</summary>
     public static string? HashOf(string sumsText, string fileName)
     {
         foreach (var raw in sumsText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
