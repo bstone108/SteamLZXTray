@@ -36,7 +36,15 @@ Settings you might change are on the **Settings** tab. Click **Save settings** f
 - **Custom folders**: other folders to compress the same way. **Add** and **Remove** save right away.
 - How busy the PC can be before it waits, and the smallest file it will compress.
 
-On the **Exclusion list** tab, tick a game to skip it and unpack it. The row turns red while that runs, then green when it is done. Untick it to compress the game again. Only the checkbox itself changes a row.
+## Exclusion list
+
+Click the tray icon and open the **Exclusion list** tab. It lists your installed Steam games, and any custom folders you added. Tick the checkbox itself. Clicking the name does nothing. The change is saved right away.
+
+Tick a game or folder to unpack it and stop compressing it from then on. Unpacking starts immediately, even if the PC is busy, and it goes ahead of other compression. The row is red while that runs and green when it is done. **Pause** still pauses it. You do not need to verify the game in Steam.
+
+Untick it to compress it again. That follows the usual idle rules. If the app is not already busy with a pass, it starts right away.
+
+The list is remembered. Unpacking that was not finished continues the next time the app starts. If unpacking gets stuck, the window title says a reboot may fix it. Games you uninstall in Steam, and custom folders that are gone, drop off the list.
 
 ## Updates
 
@@ -48,7 +56,7 @@ It stays on the kind of build you already have (with .NET included, or using the
 
 **Settings → Uninstall...** removes the Start with Windows entry, the Start menu shortcut, and the program folder, then closes the app. It asks whether to keep your settings and logs. Files that are already compressed stay compressed and keep working.
 
-To unpack a game, tick it on the Exclusion list. You do not have to verify the game in Steam.
+To unpack a game and keep the app, use the Exclusion list.
 
 ## Files and folders
 
