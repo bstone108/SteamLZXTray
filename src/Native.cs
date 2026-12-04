@@ -55,13 +55,24 @@ internal static class Native
     public const uint FSCTL_DELETE_EXTERNAL_BACKING = 0x00090314; // fn 197
     /// <summary>CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_ANY_ACCESS). A null input sets sparse; clearing requires SetSparse = 0.</summary>
     public const uint FSCTL_SET_SPARSE = 0x000900C4;
+    /// <summary>CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 51, METHOD_NEITHER, FILE_READ_DATA). Input and output are FILE_ALLOCATED_RANGE_BUFFER.</summary>
+    public const uint FSCTL_QUERY_ALLOCATED_RANGES = 0x000940CF;
+    public const int ERROR_MORE_DATA = 234;
     public const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
 
-    /// <summary>One-byte FILE_SET_SPARSE_BUFFER. SetSparse 0 clears the flag.</summary>
+    /// <summary>One-byte FILE_SET_SPARSE_BUFFER. SetSparse 0 clears the flag. SetSparse 1 sets it.</summary>
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct FILE_SET_SPARSE_BUFFER
     {
         public byte SetSparse;
+    }
+
+    /// <summary>FILE_ALLOCATED_RANGE_BUFFER. FileOffset and Length are byte counts.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILE_ALLOCATED_RANGE_BUFFER
+    {
+        public long FileOffset;
+        public long Length;
     }
     public const uint WOF_CURRENT_VERSION = 1;
     public const uint WOF_PROVIDER_FILE = 2;
@@ -92,6 +103,12 @@ internal static class Native
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode,
         ref FILE_SET_SPARSE_BUFFER lpInBuffer, int nInBufferSize, IntPtr lpOutBuffer, int nOutBufferSize,
+        out int lpBytesReturned, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode,
+        ref FILE_ALLOCATED_RANGE_BUFFER lpInBuffer, int nInBufferSize, byte[] lpOutBuffer, int nOutBufferSize,
         out int lpBytesReturned, IntPtr lpOverlapped);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -336,5 +353,38 @@ internal static class Native
     {
         var sb = new StringBuilder(1024);
         return GetVolumePathNameW(path, sb, sb.Capacity) ? sb.ToString() : null;
+    }
+
+    /// <summary>
+    /// FSCTL_QUERY_ALLOCATED_RANGES over [0, <paramref name="size"/>) on an already-open handle.
+    /// Null when the call fails (including a buffer that never grows large enough). An empty list
+    /// is a successful query that found no allocated bytes.
+    /// </summary>
+    public static List<FileWalk.ByteRange>? QueryAllocatedRanges(SafeFileHandle handle, long size)
+    {
+        if (handle.IsInvalid || size < 0) return null;
+        if (size == 0) return new List<FileWalk.ByteRange>();
+        var input = new FILE_ALLOCATED_RANGE_BUFFER { FileOffset = 0, Length = size };
+        int count = 8;
+        for (int attempt = 0; attempt < 16; attempt++)
+        {
+            var output = new byte[count * 16];
+            bool ok = DeviceIoControl(handle, FSCTL_QUERY_ALLOCATED_RANGES, ref input,
+                Marshal.SizeOf<FILE_ALLOCATED_RANGE_BUFFER>(), output, output.Length, out int returned, IntPtr.Zero);
+            if (ok) return ParseAllocatedRanges(output, returned);
+            int err = Marshal.GetLastWin32Error();
+            if (err != ERROR_MORE_DATA || count > 1_000_000) return null;
+            count *= 2;
+        }
+        return null;
+    }
+
+    private static List<FileWalk.ByteRange>? ParseAllocatedRanges(byte[] buf, int returned)
+    {
+        if (returned < 0 || returned > buf.Length || (returned & 15) != 0) return null;
+        var list = new List<FileWalk.ByteRange>(returned / 16);
+        for (int i = 0; i < returned; i += 16)
+            list.Add(new FileWalk.ByteRange(BitConverter.ToInt64(buf, i), BitConverter.ToInt64(buf, i + 8)));
+        return list;
     }
 }

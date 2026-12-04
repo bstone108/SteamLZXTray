@@ -18,9 +18,6 @@ internal static class SteamUpdateQueue
     /// <param name="excluded">True if this game is on the Exclusion list.</param>
     /// <param name="alreadyPending">True if the game is already on the pending-trigger queue.</param>
     /// <param name="workshop">Workshop fingerprint, or <see cref="SteamGameState.WorkshopBusy"/> while it is downloading.</param>
-    /// <param name="stagingSize">ACF StagingSize. Non-zero means Steam is still committing.</param>
-    /// <param name="buildId">Installed buildid.</param>
-    /// <param name="targetBuildId">ACF TargetBuildID. A different non-zero value means the new build is not committed yet.</param>
     public static bool ShouldQueue(
         int stateFlags,
         bool knownSame,
@@ -28,12 +25,9 @@ internal static class SteamUpdateQueue
         bool gameLogBuildMatches,
         bool excluded,
         bool alreadyPending,
-        string? workshop = null,
-        long stagingSize = 0,
-        string? buildId = null,
-        string? targetBuildId = null)
+        string? workshop = null)
     {
-        return SteamGameState.IsFullyInstalled(stateFlags, stagingSize, buildId, targetBuildId)
+        return SteamGameState.IsFullyInstalled(stateFlags)
             && !SteamGameState.IsWorkshopBusy(workshop)
             && !knownSame
             && !(!hasLastKnownBaseline && gameLogBuildMatches)
@@ -42,13 +36,15 @@ internal static class SteamUpdateQueue
     }
 
     /// <summary>
-    /// A queued key is walked only when its manifest is settled. A custom folder, or a Steam key whose manifest
-    /// is gone, is not held. Mid-update games stay on the queue.
+    /// A queued key is walked when its manifest is ready. A custom folder, or a Steam key whose manifest
+    /// is gone, is not held. A live update (see <see cref="SteamGameState.IsUpdating"/>) stays on the queue.
+    /// Stale StagingSize, TargetBuildID and Bytes* values do not hold it.
     /// </summary>
     public static bool ShouldStartTriggered(string key, SteamGameState? state)
     {
         if (!AppSettings.IsSteamExclusionKey(key)) return true;
         if (state == null) return true;
+        if (SteamGameState.IsUpdating(state.StateFlags)) return false;
         return SteamGameState.IsFullyInstalled(state);
     }
 

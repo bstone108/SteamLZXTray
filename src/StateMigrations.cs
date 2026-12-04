@@ -80,4 +80,9 @@ internal static class StateMigrations
     // StateFlags was exactly 4, so shared installs, soundtracks and workshop were never finished. The game log
     // for folders those builds did walk is still right and is kept. Apply sets CatchUp; the engine queues the
     // leftovers and marks sibling app ids complete. It does not start a full scan or change the schedule.
+
+    // No baseline 3. v2026.12.04.08 hid idle apps whose StateFlags were still FullyInstalled but whose ACF
+    // kept a stale StagingSize or TargetBuildID. It did not delete GameSavings, the game log, or exclusions:
+    // those drop only when the ACF is gone (or a custom folder is). Discovery counts those apps again, and
+    // the game log still marks them done, so they are not walked again.
 }

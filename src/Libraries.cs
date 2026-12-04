@@ -329,7 +329,8 @@ internal static class LibraryDiscovery
 
     /// <summary>
     /// Currently installed items that can be shown on the Exclusion list tab: Steam games with an ACF present,
-    /// a ready FullyInstalled state, and an install or workshop folder on disk; plus sourcemods and custom folders that still exist.
+    /// a counted install (flags-only fully installed, or a live update that still has its files), and an
+    /// install or workshop folder on disk; plus sourcemods and custom folders that still exist.
     /// Includes games on unsupported or excluded-drive libraries so they can still be excluded (and aren't pruned).
     /// </summary>
     public static List<ExcludableItem> ListInstalledExcludable(List<LibraryInfo> libs, AppSettings settings)

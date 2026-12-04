@@ -235,17 +235,13 @@ internal sealed partial class Engine
         bool skipListed = _skip.ShouldSkip(full, e.Size, e.MtimeTicks);
         bool wofListing = FileOps.IsWofCompressed(e);
         // The listing tag is normally hidden by the WOF filter, so most files take the real query below.
-        // A WOF file is also sparse with a small allocation; ask WOF before treating that as a hole.
+        // Sparse holes are not decided from GetCompressedFileSize. CompressLzx asks
+        // FSCTL_QUERY_ALLOCATED_RANGES on the exclusive handle.
         bool obviousSkip = e.Size < ctx.MinSize || e.IsReparse || (e.Attributes & FileWalk.HardSkip) != 0 || skipListed;
         bool wof = wofListing;
-        long allocation = -1;
         if (!obviousSkip && !wof)
-        {
             wof = WofInfo.IsBacked(FileOps.QueryWof(full, out _));
-            if (!wof && (e.Attributes & FileWalk.Sparse) != 0)
-                allocation = Native.CompressedSize(full);
-        }
-        switch (FileWalk.Classify(e.Attributes, e.Size, ctx.MinSize, e.IsReparse, e.ReparseTag, skipListed, wof, allocation))
+        switch (FileWalk.Classify(e.Attributes, e.Size, ctx.MinSize, e.IsReparse, e.ReparseTag, skipListed, wof))
         {
             case FileWalkKind.AlreadyCompressed: return Skipped(rel, ref ctx.AlreadyCompressed);
             case FileWalkKind.Skip: return Skipped(rel, ref ctx.SkippedOther);
@@ -277,6 +273,9 @@ internal sealed partial class Engine
                 lock (_lock) _state.CurrentUnitIncomplete = true;
                 Advance(rel, true);
                 return true;
+            case CompressResult.Skipped:
+                // Hole, or the allocated-range query failed. Not skip-listed: a later pass can try again.
+                return Skipped(rel, ref ctx.SkippedOther);
             case CompressResult.NotBeneficial:
             case CompressResult.Failed:
                 ctx.SkippedOther++;

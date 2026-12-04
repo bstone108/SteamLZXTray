@@ -66,14 +66,16 @@ internal static class InstallLayout
     public static string WorkshopContent(string steamApps, string appId) =>
         Norm(Path.Combine(steamApps, "workshop", "content", appId));
 
-    /// <summary>Fully installed apps that have an install folder and/or workshop content. Apps that share a path are one group.</summary>
+    /// <summary>Counted apps that have an install folder and/or workshop content. Apps that share a path are one group. A live update stays counted.</summary>
     public static List<AppInstall> DiscoverApps(
         string libraryPath, string steamApps, IEnumerable<AcfInfo> acfs, Func<string, bool> directoryExists)
     {
         var apps = new List<AppInstall>();
         foreach (var a in acfs)
         {
-            if (a == null || !SteamGameState.IsFullyInstalled(a)) continue;
+            // Flags-only install, plus a live update that still has its files (Halo is StateFlags 1042).
+            // Stale StagingSize / TargetBuildID / Bytes* do not drop the app.
+            if (a == null || !SteamGameState.IsCounted(a)) continue;
             if (string.IsNullOrEmpty(a.AppId)) continue;
             string? install = ResolveInstallRoot(steamApps, a.InstallDir, directoryExists);
             string? workshop = null;

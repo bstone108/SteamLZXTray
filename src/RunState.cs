@@ -232,6 +232,8 @@ internal sealed class SteamGameState
     public const int BackupRunning = 4096;
     /// <summary>Steam EAppState.AppRunning. The install is in place; the game is open.</summary>
     public const int AppRunning = 8192;
+    /// <summary>Steam EAppState.DataLocked. Not an update, and not "not installed".</summary>
+    public const int Locked = 16;
     public const int Reconfiguring = 65536;
     public const int Validating = 131072;
     public const int AddingFiles = 262144;
@@ -248,6 +250,28 @@ internal sealed class SteamGameState
         | Uninstalling | BackupRunning | Reconfiguring | Validating | AddingFiles | Preallocating
         | Downloading | Staging | Committing | UpdateStopping;
 
+    /// <summary>
+    /// The app is gone or the files are not there. An ACF that is still on disk with one of these bits
+    /// is not a game to keep counting. Live update bits are not in this mask: Steam often clears
+    /// FullyInstalled while it is updating an install that is still on disk.
+    /// </summary>
+    public const int NotInstalled = Uninstalled | FilesMissing | FilesCorrupt | Uninstalling;
+
+    /// <summary>
+    /// Live EAppState bits that mean an update or download is active (Open Steamworks AppsCommon.h).
+    /// UpdateRunning (256), UpdatePaused (512), UpdateStarted (1024), Validating (131072),
+    /// AddingFiles (262144), Preallocating (524288), Downloading (1048576), Staging (2097152),
+    /// Committing (4194304), UpdateStopping (8388608).
+    /// UpdateRequired (2) is not included: it means an update is available and the files already on
+    /// disk are a finished install. Locked (16) is DataLocked, not an update. Halo's 1042 is
+    /// UpdateRequired | Locked | UpdateStarted, so UpdateStarted makes it updating.
+    /// UpdatePaused is included: a paused update is not finished, and Steam writes again when it resumes.
+    /// AddingFiles, Preallocating and UpdateStopping are the rest of that same pipeline.
+    /// </summary>
+    public const int Updating =
+        UpdateRunning | UpdatePaused | UpdateStarted | Validating | AddingFiles | Preallocating
+        | Downloading | Staging | Committing | UpdateStopping;
+
     /// <summary>Workshop manifest token while Steam is still downloading workshop items. Not a fingerprint.</summary>
     public const string WorkshopBusy = "busy";
 
@@ -260,38 +284,33 @@ internal sealed class SteamGameState
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Workshop { get; set; }
 
-    /// <summary>Bytes Steam still has staged. Omitted when 0, so a settled game does not change state.json.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public long StagingSize { get; set; }
-
-    /// <summary>Set only while it differs from <see cref="BuildId"/> (Steam is still committing that build).</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? TargetBuildId { get; set; }
-
-    /// <summary>FullyInstalled is set, and Steam is not updating, validating, or missing files. SharedOnly and AppRunning still count.</summary>
+    /// <summary>FullyInstalled is set, and Steam is not updating, validating, or missing files. SharedOnly and AppRunning still count. StagingSize, TargetBuildID and the Bytes* fields are not consulted.</summary>
     public static bool IsFullyInstalled(int stateFlags) =>
         (stateFlags & FullyInstalled) != 0 && (stateFlags & NotReady) == 0;
 
-    /// <summary>
-    /// Installed, and the manifest is not mid-update. Steam often leaves StateFlags at FullyInstalled while it is
-    /// still committing: StagingSize is non-zero, or TargetBuildID is the new build and buildid is still the old one.
-    /// A missing or "0" target build is not a mismatch (older manifests omit it).
-    /// </summary>
-    public static bool IsFullyInstalled(int stateFlags, long stagingSize, string? buildId, string? targetBuildId) =>
-        IsFullyInstalled(stateFlags) && stagingSize == 0 && !TargetBuildDiffers(buildId, targetBuildId);
-
     public static bool IsFullyInstalled(AcfInfo manifest) =>
-        manifest != null && IsFullyInstalled(manifest.StateFlags, manifest.StagingSize, manifest.BuildId, manifest.TargetBuildId);
+        manifest != null && IsFullyInstalled(manifest.StateFlags);
 
     public static bool IsFullyInstalled(SteamGameState state) =>
-        state != null && IsFullyInstalled(state.StateFlags, state.StagingSize, state.BuildId, state.TargetBuildId);
+        state != null && IsFullyInstalled(state.StateFlags);
 
-    public static bool TargetBuildDiffers(string? buildId, string? targetBuildId)
-    {
-        if (string.IsNullOrEmpty(targetBuildId) || targetBuildId == "0") return false;
-        if (string.IsNullOrEmpty(buildId)) return false;
-        return !string.Equals(buildId, targetBuildId, StringComparison.Ordinal);
-    }
+    /// <summary>
+    /// True when a live update/download bit is set. A walk that a Steam update already triggered waits on this.
+    /// Discovery also keeps the app in the total while the bit is set; it does not start that walk.
+    /// </summary>
+    public static bool IsUpdating(int stateFlags) => (stateFlags & Updating) != 0;
+
+    /// <summary>
+    /// Belongs in discovery, the game total and the Exclusion list. A finished install uses
+    /// <see cref="IsFullyInstalled"/>. A live update whose files are still on disk counts too:
+    /// Steam clears the FullyInstalled bit while it is updating (Halo shows 1042, UpdateRequired | Locked | UpdateStarted).
+    /// That does not make the app ready to compress; <see cref="IsUpdating"/> holds the triggered walk.
+    /// </summary>
+    public static bool IsCounted(int stateFlags) =>
+        IsFullyInstalled(stateFlags) || (IsUpdating(stateFlags) && (stateFlags & NotInstalled) == 0);
+
+    public static bool IsCounted(AcfInfo manifest) =>
+        manifest != null && IsCounted(manifest.StateFlags);
 
     public static bool IsWorkshopBusy(string? workshop) => workshop == WorkshopBusy;
 
@@ -303,8 +322,6 @@ internal sealed class SteamGameState
         SizeOnDisk = a.SizeOnDisk,
         StateFlags = a.StateFlags,
         Workshop = string.IsNullOrEmpty(workshop) ? null : workshop,
-        StagingSize = a.StagingSize,
-        TargetBuildId = TargetBuildDiffers(a.BuildId, a.TargetBuildId) ? a.TargetBuildId : null,
     };
 
     public bool SameAs(SteamGameState other) =>
