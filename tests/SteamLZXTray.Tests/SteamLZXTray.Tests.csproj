@@ -30,6 +30,9 @@
     <Compile Include="../../src/UpdateSkipList.cs" Link="src/UpdateSkipList.cs" />
     <Compile Include="../../src/ResumableDownload.cs" Link="src/ResumableDownload.cs" />
     <Compile Include="../../src/SteamUpdateQueue.cs" Link="src/SteamUpdateQueue.cs" />
+    <Compile Include="../../src/InstallLayout.cs" Link="src/InstallLayout.cs" />
+    <Compile Include="../../src/CatchUp.cs" Link="src/CatchUp.cs" />
+    <Compile Include="../../src/EngineStatus.cs" Link="src/EngineStatus.cs" />
     <Compile Include="../../src/LeftoverCleanup.cs" Link="src/LeftoverCleanup.cs" />
     <Compile Include="../../src/VolumeOtherIo.cs" Link="src/VolumeOtherIo.cs" />
     <Compile Include="../../src/Vdf.cs" Link="src/Vdf.cs" />

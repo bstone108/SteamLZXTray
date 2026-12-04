@@ -513,9 +513,9 @@ internal sealed partial class MainForm : Form
         _valLast.Text = st.LastRunCompletedUtc is DateTime d ? d.ToLocalTime().ToString("g") : "never";
         _valQueued.Text = st.PendingTriggers.ToString("N0");
         var (done, total) = _engine.CompletedTotals();
-        _valGames.Text = $"{done:N0} of {total:N0} games/folders";
-        _valRun.Text = $"{st.RunFilesProcessed:N0} checked, {st.RunFilesCompressed:N0} compressed, {Fmt.Bytes(st.RunBytesSaved)} saved";
-        _valAllTime.Text = $"{st.TotalFilesCompressed:N0} files, {Fmt.Bytes(st.TotalBytesSaved)} saved";
+        _valGames.Text = EngineStatus.GamesLine(done, total);
+        _valRun.Text = EngineStatus.RunLine(st.RunFilesProcessed, st.RunFilesCompressed, st.RunBytesSaved);
+        _valAllTime.Text = EngineStatus.AllTimeLine(st.TotalFilesCompressed, st.TotalBytesSaved);
         _valSkip.Text = $"{st.SkipListCount:N0} files";
         _valCpu.Text = $"{st.CpuOther:0}%";
         _valDriveOther.Text = st.DiskOtherMBps >= 0 ? $"{st.DiskOtherMBps:0.0} MB/s" : "-";

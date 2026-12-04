@@ -36,37 +36,95 @@ internal sealed partial class Engine
     public void SetGameExcluded(string key, bool excluded)
     {
         if (string.IsNullOrWhiteSpace(key)) return;
+        var apps = LibraryDiscovery.AllApps(_libraries);
+        List<InstallLayout.ExclusionRow> rows;
         string label = key;
         lock (_lock)
         {
-            var item = LibraryDiscovery.ListInstalledExcludable(_libraries, _settings)
-                .FirstOrDefault(i => i.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+            var items = LibraryDiscovery.ListInstalledExcludable(_libraries, _settings);
+            rows = items.Select(i => new InstallLayout.ExclusionRow
+            {
+                Key = i.Key,
+                Excluded = _settings.IsGameExcluded(i.Key),
+                Pending = _state.IsDecompressPending(i.Key),
+                Complete = _state.IsDecompressComplete(i.Key),
+            }).ToList();
+            var item = items.FirstOrDefault(i => i.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
             if (item != null) label = item.DisplayName;
-
-            if (excluded)
+        }
+        if (!rows.Any(r => r.Key.Equals(key, StringComparison.OrdinalIgnoreCase))) return;
+        var group = InstallLayout.ToggleExclusion(apps, rows, key, excluded);
+        string canon = InstallLayout.CanonicalKey(apps, key);
+        lock (_lock)
+        {
+            ApplyExclusionRows(rows);
+            if (!excluded)
             {
-                if (!_settings.IsGameExcluded(key))
-                    _settings.ExcludedGames.Add(key);
-                _state.SetPendingDecompress(key);
-            }
-            else
-            {
-                _settings.ExcludedGames.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
-                _state.UncheckAndQueueCompress(key);
-                _state.GameSavings.Remove(key);
-                if (_gameLog.Remove(key)) _gameLog.Save();
+                foreach (var k in group)
+                {
+                    _state.GameSavings.Remove(k);
+                    _gameLog.Remove(k);
+                }
+                _gameLog.Save();
+                _state.UncheckAndQueueCompress(canon);
                 if (_state.PendingGameListActions.Count == 0) _state.DecompressStuck = false;
             }
-
             _settings.Save();
             _state.Save();
         }
         if (excluded)
-            Log.Write($"Exclusion list: {label} checked; Pending decompress (takes priority over compression, not idle-gated).");
+            Log.Write($"Exclusion list: {label} checked; the shared folder is Pending decompress once (takes priority over compression, not idle-gated).");
         else
-            Log.Write($"Exclusion list: {label} unchecked; Pending and Complete flags cleared and queued for normal compression (normal priority, idle limits; a pass starts for it now if none is running).");
+            Log.Write($"Exclusion list: {label} unchecked; shared apps restored and the folder queued once for normal compression.");
         ThreadPool.QueueUserWorkItem(_ => RefreshLibraries());
         _wake.Set();
+    }
+
+    /// <summary>Apps that share a folder stay excluded together, with the same pending or complete flag.</summary>
+    private void AlignSharedExclusions(List<LibraryInfo> libs, AppSettings settings)
+    {
+        var apps = LibraryDiscovery.AllApps(libs);
+        if (apps.Count == 0) return;
+        List<InstallLayout.ExclusionRow> rows;
+        lock (_lock)
+        {
+            rows = LibraryDiscovery.ListInstalledExcludable(libs, settings).Select(i => new InstallLayout.ExclusionRow
+            {
+                Key = i.Key,
+                Excluded = settings.IsGameExcluded(i.Key),
+                Pending = _state.IsDecompressPending(i.Key),
+                Complete = _state.IsDecompressComplete(i.Key),
+            }).ToList();
+        }
+        if (!InstallLayout.AlignExclusion(apps, rows)) return;
+        lock (_lock)
+        {
+            ApplyExclusionRows(rows);
+            settings.Save();
+            _state.Save();
+        }
+    }
+
+    /// <summary>Caller holds _lock. Copies row flags into settings and state. Does not queue compression.</summary>
+    private void ApplyExclusionRows(IEnumerable<InstallLayout.ExclusionRow> rows)
+    {
+        foreach (var row in rows)
+        {
+            bool was = _settings.IsGameExcluded(row.Key);
+            if (row.Excluded && !was) _settings.ExcludedGames.Add(row.Key);
+            if (!row.Excluded) _settings.ExcludedGames.RemoveAll(k => k.Equals(row.Key, StringComparison.OrdinalIgnoreCase));
+            if (row.Pending)
+            {
+                if (!_state.IsDecompressPending(row.Key)) _state.SetPendingDecompress(row.Key);
+                else _state.CompletedDecompressKeys.RemoveAll(k => k.Equals(row.Key, StringComparison.OrdinalIgnoreCase));
+            }
+            else if (row.Complete)
+            {
+                _state.RemoveGameListAction(row.Key);
+                if (!_state.IsDecompressComplete(row.Key)) _state.CompletedDecompressKeys.Add(row.Key);
+            }
+            else _state.ClearDecompressFlags(row.Key);
+        }
     }
 
     private bool HasPendingDecompress
@@ -99,12 +157,13 @@ internal sealed partial class Engine
 
         _applyingGameList = true;
         EnterDecompressPriority();
+        var handled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             foreach (var key in keys)
             {
                 if (Halting) return true;
-                if (!StillQueued(key, GameListAction.Decompress)) continue;
+                if (handled.Contains(key) || !StillQueued(key, GameListAction.Decompress)) continue;
 
                 var unit = ResolveGameListUnit(key);
                 if (unit == null)
@@ -118,13 +177,16 @@ internal sealed partial class Engine
                     continue;
                 }
 
+                var group = unit.AppKeys.Count > 0 ? unit.AppKeys : new List<string> { key };
+                foreach (var g in group) handled.Add(g);
                 SetCurrentUnitStatus(unit);
-                Log.Write($"Decompressing excluded game: {unit.DisplayName} ({unit.Root})");
+                Log.Write($"Decompressing excluded game: {unit.DisplayName} ({string.Join("; ", UnitRoots(unit))})");
                 bool finished = DecompressUnit(unit);
                 if (!finished) return HasPendingDecompress;
                 lock (_lock)
                 {
-                    _state.SetDecompressComplete(key);
+                    foreach (var g in group)
+                        if (_state.IsDecompressPending(g)) _state.SetDecompressComplete(g);
                     _state.Save();
                 }
             }
@@ -167,17 +229,25 @@ internal sealed partial class Engine
     {
         var settings = Settings;
         var libs = LibraryDiscovery.Discover(settings);
+        foreach (var lib in libs.Where(l => l.Kind == LibraryKind.Steam))
+        {
+            var walk = LibraryDiscovery.WalksFor(lib).FirstOrDefault(w =>
+                w.Key.Equals(key, StringComparison.OrdinalIgnoreCase)
+                || w.AppKeys.Any(k => k.Equals(key, StringComparison.OrdinalIgnoreCase)));
+            if (walk == null || walk.Roots.Count == 0 || !walk.Roots.Any(Directory.Exists)) continue;
+            return LibraryDiscovery.ToUnit(lib, walk);
+        }
         var item = LibraryDiscovery.ListInstalledExcludable(libs, settings)
             .FirstOrDefault(i => i.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
         if (item == null || !Directory.Exists(item.Root)) return null;
-        var lib = libs.FirstOrDefault(l => l.Path.Equals(item.LibraryPath, StringComparison.OrdinalIgnoreCase));
+        var owner = libs.FirstOrDefault(l => l.Path.Equals(item.LibraryPath, StringComparison.OrdinalIgnoreCase));
         var unit = new WorkUnit
         {
             Key = item.Key,
             DisplayName = item.DisplayName,
             Root = item.Root,
             Recursive = true,
-            Library = lib ?? new LibraryInfo
+            Library = owner ?? new LibraryInfo
             {
                 Path = item.LibraryPath,
                 WalkRoot = item.Root,
@@ -187,10 +257,10 @@ internal sealed partial class Engine
         if (string.IsNullOrEmpty(unit.Library.VolumeRoot))
             unit.Library.VolumeRoot = Native.VolumeRoot(item.Root) ?? "";
         // Steam games keep ACF so completion can be recorded in the game log.
-        if (AppSettings.IsSteamExclusionKey(item.Key) && lib != null)
+        if (AppSettings.IsSteamExclusionKey(item.Key) && owner != null)
         {
             string appId = item.Key[(item.Key.LastIndexOf('|') + 1)..];
-            string manifest = Path.Combine(lib.SteamAppsDir, $"appmanifest_{appId}.acf");
+            string manifest = Path.Combine(owner.SteamAppsDir, $"appmanifest_{appId}.acf");
             unit.Acf = AcfInfo.Read(manifest);
         }
         return unit;
@@ -203,7 +273,11 @@ internal sealed partial class Engine
     private bool DecompressUnit(WorkUnit u)
     {
         int removed = 0, inUse = 0, failed = 0;
-        bool finished = DecompressDir(u, u.Root, "", ref removed, ref inUse, ref failed);
+        bool finished = true;
+        foreach (var root in UnitRoots(u))
+        {
+            if (!DecompressDir(u, root, "", ref removed, ref inUse, ref failed)) { finished = false; break; }
+        }
         if (!finished)
         {
             if (Halting) Log.Write($"{u.DisplayName}: decompression paused at the current file (will resume).");
@@ -230,7 +304,8 @@ internal sealed partial class Engine
         if (purged > 0)
             Log.Write($"Purged {purged} skip-list entries for {u.DisplayName}.");
         lock (_lock) _state.DecompressStuck = false;
-        SetGameSavings(u.Key, null); // nothing is compressed any more: this game's saved figure is 0
+        var keys = u.AppKeys.Count > 0 ? u.AppKeys : new List<string> { u.Key };
+        foreach (var k in keys) SetGameSavings(k, null); // nothing is compressed any more: this folder's saved figure is 0
         Log.Write($"{u.DisplayName}: decompressed {removed} file(s).");
         return true;
     }

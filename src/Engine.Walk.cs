@@ -16,13 +16,58 @@ internal sealed partial class Engine
         public int Seen, CompressedNow, AlreadyCompressed, SkippedOther, Unverified;
     }
 
+    private static List<string> UnitRoots(WorkUnit u) =>
+        u.Roots.Count > 0 ? u.Roots : new List<string> { u.Root };
+
+    /// <summary>Workshop content Steam is still writing. The install folder is not skipped.</summary>
+    private static bool WorkshopRootBusy(WorkUnit u, string root)
+    {
+        if (u.Library == null || !u.WorkshopRoots.Any(r => r.Equals(root, StringComparison.OrdinalIgnoreCase))) return false;
+        foreach (var app in u.Apps)
+        {
+            if (!InstallLayout.WorkshopContent(u.Library.SteamAppsDir, app.AppId).Equals(root, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (SteamGameState.IsWorkshopBusy(InstallLayout.ReadWorkshopFingerprint(app.ManifestPath, app.AppId)))
+                return true;
+        }
+        return false;
+    }
+
+    private int _walkRootIndex;
+
+    private static void ParseResume(string? resumeRel, out int rootIndex, out string? rel)
+    {
+        rootIndex = 0;
+        rel = resumeRel;
+        if (string.IsNullOrEmpty(resumeRel) || resumeRel[0] != '|') return;
+        int bar = resumeRel.IndexOf('|', 1);
+        if (bar > 1 && int.TryParse(resumeRel.AsSpan(1, bar - 1), out int n) && n >= 0)
+        {
+            rootIndex = n;
+            rel = resumeRel[(bar + 1)..];
+        }
+    }
+
     private UnitResult WalkUnit(WorkUnit u, string? resumeRel)
     {
         var ctx = new WalkCtx { Unit = u, MinSize = Math.Max(0, Settings.MinFileSizeKB) * 1024L };
-        string[]? resume = string.IsNullOrEmpty(resumeRel) ? null : resumeRel.Split('\\');
+        var roots = UnitRoots(u);
+        ParseResume(resumeRel, out int rootIndex, out string? resumeAt);
+        if (rootIndex >= roots.Count) rootIndex = 0;
         if (ShouldPreemptCompression) return UnitResult.Aborted;
-        WalkDir(ctx, u.Root, "", resume, 0);
-        if (ctx.Aborted) return UnitResult.Aborted;
+        for (int i = rootIndex; i < roots.Count; i++)
+        {
+            if (WorkshopRootBusy(u, roots[i]))
+            {
+                Log.Write($"{u.DisplayName}: workshop still downloading, left for when Steam finishes ({roots[i]}).");
+                continue;
+            }
+            _walkRootIndex = i;
+            string[]? resume = i == rootIndex && !string.IsNullOrEmpty(resumeAt) ? resumeAt.Split('\\') : null;
+            WalkDir(ctx, roots[i], "", resume, 0);
+            if (ctx.Aborted) return UnitResult.Aborted;
+        }
+        _walkRootIndex = 0;
         Log.Write($"{u.DisplayName}: {ctx.Seen:N0} files checked, {ctx.CompressedNow:N0} compressed now, {ctx.AlreadyCompressed:N0} already WOF-compressed (skipped), {ctx.SkippedOther:N0} skipped (small/skip list/special)"
                   + (ctx.Unverified > 0 ? $", {ctx.Unverified:N0} not verified" : "") + ".");
         if (LibraryDiscovery.IsUnitExcluded(Settings, u))
@@ -262,7 +307,7 @@ internal sealed partial class Engine
     {
         lock (_lock)
         {
-            _state.LastCompletedRelPath = rel;
+            _state.LastCompletedRelPath = _walkRootIndex <= 0 ? rel : "|" + _walkRootIndex + "|" + rel;
             if (force || (DateTime.UtcNow - _lastStateSave).TotalSeconds >= 2)
             {
                 _state.Save();

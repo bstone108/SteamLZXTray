@@ -59,9 +59,37 @@ internal sealed partial class Engine : IDisposable
             _gameLog.Save();
         }
         if (effects.ResetSkipList) _skip.Clear();
+        if (effects.CatchUp)
+        {
+            var (queued, marked) = RunContentCatchUp();
+            Log.Write($"Data baseline {StateMigrations.Current}: catch-up queued {queued} unfinished install(s) and marked {marked} shared app(s) complete. No full scan; the schedule was not changed.");
+        }
         _state.Save();
-        Log.Write($"Upgrade to the 2026.11.28.11 baseline: reset the saved/lifetime counters, {oldLog:N0} game-log completion record(s), {oldSkip:N0} skip-list entr(ies), {oldCompleted} Exclusion list Complete flag(s), any in-progress pass and the legacy reset flag. "
-                  + $"All {_state.PendingGameListActions.Count} checked Exclusion list game(s) are Pending again (re-verified with the real WOF query). Settings and the checked set are unchanged. A full scan starts now.");
+        if (effects.ResetGameLog)
+            Log.Write($"Upgrade to the 2026.11.28.11 baseline: reset the saved/lifetime counters, {oldLog:N0} game-log completion record(s), {oldSkip:N0} skip-list entr(ies), {oldCompleted} Exclusion list Complete flag(s), any in-progress pass and the legacy reset flag. "
+                      + $"All {_state.PendingGameListActions.Count} checked Exclusion list game(s) are Pending again (re-verified with the real WOF query). Settings and the checked set are unchanged. A full scan starts now.");
+    }
+
+    /// <summary>
+    /// Baseline 2 job. Reads manifests and folder names against the game log. Queues leftovers onto the pending
+    /// queue and writes completion records for apps that share an already-finished folder. Does not change
+    /// schedule fields.
+    /// </summary>
+    private (int Queued, int Marked) RunContentCatchUp()
+    {
+        var walks = new List<InstallLayout.Walk>();
+        foreach (var lib in LibraryDiscovery.Discover(Settings).Where(l => l.Kind == LibraryKind.Steam && l.Supported))
+            walks.AddRange(LibraryDiscovery.WalksFor(lib));
+        var plan = CatchUp.Reconcile(
+            walks,
+            key => _gameLog.Steam.TryGetValue(key, out var e) ? e.BuildId : null,
+            _gameLog.Folders.ContainsKey,
+            _state.PendingTriggerKeys,
+            queueExtraRootsOnDoneInstalls: true);
+        int before = _state.PendingTriggerKeys.Count;
+        CatchUp.ApplyPlan(_state, _gameLog, plan);
+        if (plan.MarkComplete.Count > 0) _gameLog.Save();
+        return (_state.PendingTriggerKeys.Count - before, plan.MarkComplete.Count);
     }
 
     /// <summary>

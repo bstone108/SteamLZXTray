@@ -8,7 +8,7 @@ namespace SteamLZXTray;
 /// </summary>
 internal static class SteamUpdateQueue
 {
-    /// <param name="stateFlags">The ACF StateFlags value (4 = fully installed).</param>
+    /// <param name="stateFlags">The ACF StateFlags bitmask. Ready when the FullyInstalled bit is set and Steam is not writing the install.</param>
     /// <param name="knownSame">True when last-known state already matches this ACF (no change).</param>
     /// <param name="hasLastKnownBaseline">True when last-known Steam state has been seeded.</param>
     /// <param name="gameLogBuildMatches">
@@ -17,15 +17,18 @@ internal static class SteamUpdateQueue
     /// </param>
     /// <param name="excluded">True if this game is on the Exclusion list.</param>
     /// <param name="alreadyPending">True if the game is already on the pending-trigger queue.</param>
+    /// <param name="workshop">Workshop fingerprint, or <see cref="SteamGameState.WorkshopBusy"/> while it is downloading.</param>
     public static bool ShouldQueue(
         int stateFlags,
         bool knownSame,
         bool hasLastKnownBaseline,
         bool gameLogBuildMatches,
         bool excluded,
-        bool alreadyPending)
+        bool alreadyPending,
+        string? workshop = null)
     {
-        return stateFlags == SteamGameState.FullyInstalled
+        return SteamGameState.IsFullyInstalled(stateFlags)
+            && !SteamGameState.IsWorkshopBusy(workshop)
             && !knownSame
             && !(!hasLastKnownBaseline && gameLogBuildMatches)
             && !excluded
@@ -49,7 +52,8 @@ internal static class SteamUpdateQueue
         var found = new List<Detection>();
         foreach (var (key, now) in current)
         {
-            if (now.StateFlags != SteamGameState.FullyInstalled) continue; // still updating; the watcher will queue when it finishes
+            if (!SteamGameState.IsFullyInstalled(now.StateFlags)) continue; // still updating; the watcher will queue when it finishes
+            if (SteamGameState.IsWorkshopBusy(now.Workshop)) continue;
             string? why = null;
             if (passSnapshot != null)
             {

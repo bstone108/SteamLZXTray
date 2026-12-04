@@ -16,20 +16,33 @@ internal sealed partial class Engine
         return !ShouldAbort && WaitUnlessPaused();
     }
 
-    /// <summary>Measure a whole game folder. False if the measurement was interrupted.</summary>
+    /// <summary>Measure every content folder of a walk once. A busy workshop download is left out. False if interrupted.</summary>
     private bool MeasureUnit(WorkUnit u, out GameSavings result)
     {
         long files = 0, saved = 0;
-        bool ok = FileOps.MeasureDir(u.Root, u.Recursive, MeasureProceed, ref files, ref saved);
+        foreach (var root in UnitRoots(u))
+        {
+            if (WorkshopRootBusy(u, root)) continue;
+            if (!FileOps.MeasureDir(root, u.Recursive, MeasureProceed, ref files, ref saved))
+            {
+                result = new GameSavings();
+                return false;
+            }
+        }
         result = new GameSavings { Files = files, SavedBytes = saved };
-        return ok;
+        return true;
     }
 
-    /// <summary>Measure a game and record its figure. False if the measurement was interrupted (nothing recorded).</summary>
+    /// <summary>Measure a game and record its figure on the canonical key only. False if interrupted (nothing recorded).</summary>
     private bool MeasureAndRecord(WorkUnit u)
     {
         if (!MeasureUnit(u, out var measured)) return false;
-        SetGameSavings(u.Key, measured);
+        var keys = u.AppKeys.Count > 0 ? u.AppKeys : new List<string> { u.Key };
+        lock (_lock)
+        {
+            InstallStats.StoreGroupSavings(_state.GameSavings, u.Key, keys, measured);
+            _state.Save();
+        }
         Log.Write($"{u.DisplayName}: {measured.Files:N0} file(s) compressed, {Fmt.Bytes(measured.SavedBytes)} saved (measured).");
         return true;
     }
@@ -66,8 +79,12 @@ internal sealed partial class Engine
         {
             var drop = new HashSet<string>(AppSettings.KeysToPrune(_state.GameSavings.Keys.ToList(), keep, catalogued, steamFound), StringComparer.OrdinalIgnoreCase);
             foreach (var u in units)
-                if (LibraryDiscovery.IsUnitExcluded(settings, u) && !_state.IsDecompressPending(u.Key))
-                    drop.Add(u.Key);
+            {
+                if (!LibraryDiscovery.IsUnitExcluded(settings, u)) continue;
+                var keys = u.AppKeys.Count > 0 ? u.AppKeys : new List<string> { u.Key };
+                foreach (var k in keys)
+                    if (!_state.IsDecompressPending(k)) drop.Add(k);
+            }
             int n = _state.GameSavings.Keys.Count(k => drop.Contains(k));
             if (n == 0) return;
             foreach (var k in _state.GameSavings.Keys.Where(k => drop.Contains(k)).ToList()) _state.GameSavings.Remove(k);
@@ -87,7 +104,7 @@ internal sealed partial class Engine
         }
         List<WorkUnit> todo;
         lock (_lock)
-            todo = units.Where(u => (u.Acf == null || u.Acf.StateFlags == SteamGameState.FullyInstalled)
+            todo = units.Where(u => (u.Apps.Count == 0 || u.Apps.Any(a => SteamGameState.IsFullyInstalled(a.StateFlags)))
                                     && !LibraryDiscovery.IsUnitExcluded(settings, u)
                                     && !_state.GameSavings.ContainsKey(u.Key)).ToList();
         if (todo.Count == 0) return;

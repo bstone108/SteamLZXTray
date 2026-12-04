@@ -45,6 +45,12 @@ var tests = new (string Name, Action Body)[]
     ("Update handoff: app exit while waiting for the file cancels without resuming", HandoffCancelledOnExit),
     ("Update handoff: a higher version replaces the pending one until the launch is committed", HandoffReplaceKeepsHigher),
     ("Live Steam-update watcher: queue a changed fully-installed game even during a pass; skip unchanged, updating, excluded, or already queued", SteamUpdateQueueRules),
+    ("Fully installed is the bit, not the value 4: 68 is ready, update-running states are not", FullyInstalledBit),
+    ("Shared install: one walk, every app id marked, and every status total counts the folder once", SharedInstallCountsOnce),
+    ("Soundtrack, workshop and sourcemods are discovered; download, temp and shader cache are not", InstalledContentRoots),
+    ("Exclusion list: one shared folder ticks and unticks together", SharedExclusionToggle),
+    ("Mid-pass: flags 68 and a finished workshop change are queued; a running update is not", MidPassNewInstallAndWorkshop),
+    ("Baseline 2 catch-up queues only missing units, marks shared apps done, and leaves the schedule alone", BaselineCatchUp),
     ("ACF cache: startup and watcher queuing leave last-known state unchanged; it updates only after the game is processed", SteamAcfCacheOnlyAfterProcessing),
     ("Manual launch policy: newer stages, same shows, older never goes backwards (pending counts)", LaunchPolicyRules),
     ("Manual launch policy: same or higher version of the other flavor may switch; never downgrade", LaunchPolicyFlavorSwitch),
@@ -578,7 +584,7 @@ static void BaselineMigration()
     s.SetGameListAction("gone|9", GameListAction.Decompress);
     s.SetDecompressComplete("C:\\Folder");
     var fx = StateMigrations.Apply(s, new[] { "L|1", "C:\\Folder", "l|1" });
-    Check(fx.Applied && fx.ResetGameLog && fx.ResetSkipList, "applies on a pre-baseline file and asks for the game-log and skip-list resets");
+    Check(fx.Applied && fx.ResetGameLog && fx.ResetSkipList && !fx.CatchUp, "applies on a pre-baseline file and asks for the game-log and skip-list resets (the full scan covers content; no separate catch-up)");
     Check(s.DataBaseline == StateMigrations.Current, "baseline stamped");
     Check(s.GameSavings.Count == 0 && s.TotalSavings() == (0, 0), "inflated saved/lifetime counters reset");
     Check(s.CompletedDecompressKeys.Count == 0, "Complete flags reset");
@@ -594,7 +600,7 @@ static void BaselineMigration()
     current.GameSavings["K|1"] = new GameSavings { Files = 5, SavedBytes = 50 };
     current.SetDecompressComplete("K|1");
     var noFx = StateMigrations.Apply(current, new[] { "K|1", "Z|9" });
-    Check(!noFx.Applied && !noFx.ResetGameLog && !noFx.ResetSkipList && current.TotalSavings() == (5, 50)
+    Check(!noFx.Applied && !noFx.ResetGameLog && !noFx.ResetSkipList && !noFx.CatchUp && current.TotalSavings() == (5, 50)
           && current.IsDecompressComplete("K|1") && !current.IsDecompressPending("Z|9") && current.FullScanActive && !current.RunFullScanNow,
         "a current-baseline file is left exactly as it is");
     // Second start: nothing happens again.
@@ -851,7 +857,9 @@ static void SteamUpdateQueueRules()
     Check(!SteamUpdateQueue.ShouldQueue(installed, knownSame: true, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
         "same as last-known state -> not queued");
     Check(!SteamUpdateQueue.ShouldQueue(updating, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
-        "still updating (StateFlags != 4) -> wait for a later write");
+        "update started without FullyInstalled -> wait for a later write");
+    Check(SteamUpdateQueue.ShouldQueue(SteamGameState.FullyInstalled | SteamGameState.SharedOnly, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "FullyInstalled|SharedOnly (68) is ready and is queued");
     Check(!SteamUpdateQueue.ShouldQueue(installed, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: true, alreadyPending: false),
         "excluded -> not queued");
     Check(!SteamUpdateQueue.ShouldQueue(installed, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: true),
@@ -913,6 +921,266 @@ static void SteamAcfCacheOnlyAfterProcessing()
     Check(mid.Exists(d => d.Key == dota && d.Why == "changed during the pass"), "pass-start compare still queues");
     Check(SteamUpdateQueue.SameCache(snapBefore, snap) && SteamUpdateQueue.SameCache(before, lastKnownForMid),
         "pass-start compare does not write the snapshot or last-known cache");
+}
+
+static void FullyInstalledBit()
+{
+    Check(SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled), "4");
+    Check(SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.SharedOnly), "68 FullyInstalled|SharedOnly");
+    Check(SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.AppRunning), "game running is still installed");
+    Check(SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.UpdateRequired), "update available, files already there");
+    Check(!SteamGameState.IsFullyInstalled(0), "invalid");
+    Check(!SteamGameState.IsFullyInstalled(SteamGameState.Uninstalled), "uninstalled");
+    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.FilesMissing), "files missing");
+    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.UpdateRunning), "update running");
+    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.UpdatePaused), "update paused");
+    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.UpdateStarted), "update started");
+    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.Downloading), "downloading");
+    Check(!SteamGameState.IsFullyInstalled(1026), "update started without the installed bit");
+}
+
+static AcfInfo Acf(string id, string name, string dir, int flags, string build = "1") => new()
+{
+    AppId = id, Name = name, InstallDir = dir, StateFlags = flags, BuildId = build, ManifestPath = "appmanifest_" + id + ".acf",
+};
+
+static void SharedInstallCountsOnce()
+{
+    string root = Path.Combine(Path.GetTempPath(), "lzxshare-" + Guid.NewGuid().ToString("N"));
+    string apps = Path.Combine(root, "steamapps");
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(apps, "common", "Half-Life 2"));
+        Directory.CreateDirectory(Path.Combine(apps, "common", "Portal"));
+        var acfs = new[]
+        {
+            Acf("220", "Half-Life 2", "Half-Life 2", 4, "9"),
+            Acf("340", "Half-Life 2: Lost Coast", "Half-Life 2", 68, "3"),
+            Acf("380", "Half-Life 2: Episode One", "Half-Life 2", 68, "4"),
+            Acf("420", "Half-Life 2: Episode Two", "Half-Life 2", 68, "5"),
+            Acf("400", "Portal", "Portal", 4, "8"),
+        };
+        var walks = InstallLayout.Walks(InstallLayout.DiscoverApps(root, apps, acfs, Directory.Exists));
+        Check(walks.Count == 2, "two folders, not five apps");
+        var hl2 = walks.Single(w => w.AppKeys.Any(k => k.EndsWith("|220")));
+        Check(hl2.Apps.Count == 4 && hl2.Roots.Count == 1 && hl2.AppKeys.Count == 4, "one walk, four app ids, one folder");
+        Check(hl2.AppKeys.Select(k => k[(k.LastIndexOf('|') + 1)..]).OrderBy(s => s).SequenceEqual(new[] { "220", "340", "380", "420" }),
+            "every app id is on the walk so each can be marked complete");
+
+        var savings = new Dictionary<string, GameSavings>(StringComparer.OrdinalIgnoreCase);
+        foreach (var k in hl2.AppKeys)
+            savings[k] = new GameSavings { Files = 12, SavedBytes = 5000 }; // the old triple-count
+        InstallStats.StoreGroupSavings(savings, hl2.Key, hl2.AppKeys, new GameSavings { Files = 12, SavedBytes = 5000 });
+        var portal = walks.Single(w => w.Key.EndsWith("|400"));
+        InstallStats.StoreGroupSavings(savings, portal.Key, portal.AppKeys, new GameSavings { Files = 3, SavedBytes = 100 });
+        long processed = 0, compressed = 0, bytes = 0;
+        InstallStats.AddWalk(ref processed, ref compressed, ref bytes, 40, 12, 5000); // shared folder once
+        InstallStats.AddWalk(ref processed, ref compressed, ref bytes, 8, 3, 100);
+        var (files, saved) = SavingsMath.Total(savings.Values);
+        var counts = InstallStats.Counts(walks.Select(_ => new InstallStats.UnitCount(false, true)));
+        Check(savings.Count == 2 && files == 15 && saved == 5100, "GameSavings and the all-time total count each folder once");
+        Check(processed == 48 && compressed == 15 && bytes == 5100, "this pass's checked, compressed and saved figures are one walk each");
+        Check(counts.Done == 2 && counts.Total == 2 && counts.Excluded == 0, "games done/total is folders, not app ids");
+        Check(EngineStatus.GamesLine(counts.Done, counts.Total) == "2 of 2 games/folders", "status games line");
+        Check(EngineStatus.RunLine(processed, compressed, bytes) == "48 checked, 15 compressed, 4.98 KB saved", "status this-pass line");
+        Check(EngineStatus.AllTimeLine(files, saved) == "15 files, 4.98 KB saved", "status all-time line");
+        var excluded = InstallStats.Counts(new[] { new InstallStats.UnitCount(true, false), new InstallStats.UnitCount(false, true) });
+        Check(excluded.Excluded == 1 && excluded.Total == 1 && excluded.Done == 1, "an excluded shared folder is one excluded game");
+    }
+    finally { try { Directory.Delete(root, true); } catch { } }
+}
+
+static void InstalledContentRoots()
+{
+    string root = Path.Combine(Path.GetTempPath(), "lzxroot-" + Guid.NewGuid().ToString("N"));
+    string apps = Path.Combine(root, "steamapps");
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(apps, "common", "Game"));
+        Directory.CreateDirectory(Path.Combine(apps, "music", "Game")); // common wins
+        Directory.CreateDirectory(Path.Combine(apps, "music", "ASTRONEER Soundtrack"));
+        Directory.CreateDirectory(Path.Combine(apps, "workshop", "content", "570"));
+        Directory.CreateDirectory(Path.Combine(apps, "downloading", "1"));
+        Directory.CreateDirectory(Path.Combine(apps, "temp"));
+        Directory.CreateDirectory(Path.Combine(apps, "shadercache", "570"));
+        Directory.CreateDirectory(Path.Combine(apps, "sourcemods", "mymod"));
+        Check(InstallLayout.IsLeftAlone("downloading") && InstallLayout.IsLeftAlone("temp") && InstallLayout.IsLeftAlone("shadercache"), "transient and shader cache");
+        Check(!InstallLayout.IsLeftAlone("common") && !InstallLayout.IsLeftAlone("music") && !InstallLayout.IsLeftAlone("workshop") && !InstallLayout.IsLeftAlone("sourcemods"), "installed content");
+        var acfs = new[]
+        {
+            Acf("570", "Game", "Game", 4),
+            Acf("571010", "ASTRONEER Soundtrack", "ASTRONEER Soundtrack", 4),
+        };
+        var found = InstallLayout.DiscoverApps(root, apps, acfs, Directory.Exists);
+        var game = found.Single(a => a.Acf.AppId == "570");
+        var ost = found.Single(a => a.Acf.AppId == "571010");
+        Check(game.InstallRoot != null && game.InstallRoot.Contains("common") && game.WorkshopRoot != null && game.WorkshopRoot.Contains(Path.Combine("workshop", "content", "570")),
+            "workshop belongs to the owning app, and common beats music");
+        Check(ost.InstallRoot != null && ost.InstallRoot.Contains("music") && ost.WorkshopRoot == null, "music-only folder is a unit");
+        Check(found.SelectMany(a => a.Roots).All(r => !r.Contains("downloading") && !r.Contains("shadercache") && !InstallLayout.IsLeftAlone(Path.GetFileName(r) ?? "")),
+            "download and shader cache are not units");
+        var mods = InstallLayout.SourceModFolders(apps);
+        Check(mods.Count == 1 && mods[0].EndsWith("mymod"), "sourcemod is its own unit");
+
+        var sharedDepot = new List<InstallLayout.AppInstall>
+        {
+            new() { Key = "L|1", Acf = Acf("1", "A", "A", 4), Roots = { @"C:\common\A", @"C:\depots\shared" }, InstallRoot = @"C:\common\A" },
+            new() { Key = "L|2", Acf = Acf("2", "B", "B", 4), Roots = { @"C:\common\B", @"C:\depots\shared" }, InstallRoot = @"C:\common\B" },
+            new() { Key = "L|3", Acf = Acf("3", "C", "C", 4), Roots = { @"C:\common\C" }, InstallRoot = @"C:\common\C" },
+        };
+        InstallLayout.LinkShared(sharedDepot);
+        var depotWalks = InstallLayout.Walks(sharedDepot);
+        Check(depotWalks.Count == 2 && depotWalks.Single(w => w.AppKeys.Count == 2).Roots.Count == 3, "a shared depot folder links those apps into one walk");
+        Check(InstallLayout.CanonicalKey(sharedDepot, "L|2") == InstallLayout.CanonicalKey(sharedDepot, "L|1"), "one canonical key");
+
+        string busy = InstallLayout.WorkshopFingerprint("""
+            "AppWorkshop" { "NeedsDownload" "1" "SizeOnDisk" "9" "TimeLastUpdated" "1" }
+            """);
+        string stable = InstallLayout.WorkshopFingerprint("""
+            "AppWorkshop"
+            {
+                "NeedsDownload" "0"
+                "NeedsUpdate" "0"
+                "SizeOnDisk" "9"
+                "TimeLastUpdated" "3"
+                "WorkshopItemsInstalled" { "55" { "size" "9" "timeupdated" "3" } }
+            }
+            """);
+        Check(busy == SteamGameState.WorkshopBusy && stable.Contains("55") && stable != busy, "workshop fingerprint");
+    }
+    finally { try { Directory.Delete(root, true); } catch { } }
+}
+
+static void SharedExclusionToggle()
+{
+    var apps = new List<InstallLayout.AppInstall>
+    {
+        new() { Key = "L|220", Acf = Acf("220", "Half-Life 2", "Half-Life 2", 4), Roots = { @"C:\Half-Life 2" }, GroupKey = "L|220" },
+        new() { Key = "L|340", Acf = Acf("340", "Lost Coast", "Half-Life 2", 68), Roots = { @"C:\Half-Life 2" }, GroupKey = "L|220" },
+        new() { Key = "L|380", Acf = Acf("380", "Episode One", "Half-Life 2", 68), Roots = { @"C:\Half-Life 2" }, GroupKey = "L|220" },
+        new() { Key = "L|420", Acf = Acf("420", "Episode Two", "Half-Life 2", 68), Roots = { @"C:\Half-Life 2" }, GroupKey = "L|220" },
+        new() { Key = "L|400", Acf = Acf("400", "Portal", "Portal", 4), Roots = { @"C:\Portal" }, GroupKey = "L|400" },
+    };
+    var rows = apps.Select(a => new InstallLayout.ExclusionRow { Key = a.Key }).ToList();
+    var touched = InstallLayout.ToggleExclusion(apps, rows, "L|380", true);
+    Check(touched.Count == 4 && rows.Where(r => r.Key != "L|400").All(r => r.Excluded && r.Pending && !r.Complete), "ticking one excludes and pendings the whole folder");
+    Check(rows.Single(r => r.Key == "L|400") is { Excluded: false, Pending: false }, "a different folder is left alone");
+    Check(InstallLayout.CanonicalKey(apps, "L|420") == "L|220", "the folder is queued once, on the canonical app");
+    InstallLayout.ToggleExclusion(apps, rows, "L|220", false);
+    Check(rows.All(r => !r.Excluded && !r.Pending && !r.Complete), "unticking one restores every app that shares the folder");
+}
+
+static SteamGameState Snap(string name, string build, int flags = 4, string? workshop = null) =>
+    new() { Name = name, BuildId = build, LastUpdated = "1", SizeOnDisk = "1", StateFlags = flags, Workshop = workshop };
+
+static void MidPassNewInstallAndWorkshop()
+{
+    const string old = "L|220";
+    var snap = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { [old] = Snap("Half-Life 2", "9") };
+    var current = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [old] = Snap("Half-Life 2", "9"),
+        ["L|340"] = Snap("Lost Coast", "3", SteamGameState.FullyInstalled | SteamGameState.SharedOnly),
+        ["L|9"] = Snap("Updating", "1", SteamGameState.FullyInstalled | SteamGameState.UpdateRunning),
+    };
+    var mid = SteamUpdateQueue.DetectChanges(current, snap, null, _ => false, Array.Empty<string>());
+    Check(mid.Count == 1 && mid[0].Key == "L|340" && mid[0].Why == "installed during the pass", "flags 68 is queued mid-pass");
+    var ws = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { ["L|570"] = Snap("Game", "1", workshop: "1|9|55:9:3") };
+    var before = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { ["L|570"] = Snap("Game", "1", workshop: "1|9") };
+    var changed = SteamUpdateQueue.DetectChanges(ws, before, null, _ => false, Array.Empty<string>());
+    Check(changed.Count == 1 && changed[0].Why == "changed during the pass", "a finished workshop change is queued like a game update");
+    ws["L|570"] = Snap("Game", "1", workshop: SteamGameState.WorkshopBusy);
+    Check(SteamUpdateQueue.DetectChanges(ws, before, null, _ => false, Array.Empty<string>()).Count == 0, "workshop still downloading is not queued");
+}
+
+static void BaselineCatchUp()
+{
+    var scheduled = new DateTime(2026, 12, 1, 9, 0, 0, DateTimeKind.Utc);
+    var finished = new DateTime(2026, 12, 3, 9, 0, 0, DateTimeKind.Utc);
+    var state = new RunState
+    {
+        DataBaseline = 1,
+        ActiveRun = RunKind.None,
+        LastScheduledRunUtc = scheduled,
+        LastRunCompletedUtc = finished,
+        LastFullScanDate = "2026-12-01",
+        FullScanActive = false,
+        RunFullScanNow = false,
+        HasPassStartSnapshot = false,
+        RunStartedUtc = finished,
+        HasLastKnownSteamState = true,
+    };
+    var fx = StateMigrations.Apply(state, Array.Empty<string>());
+    Check(fx.Applied && fx.CatchUp && !fx.ResetGameLog && !fx.ResetSkipList, "baseline 1 raises the catch-up flag and resets nothing");
+    Check(state.DataBaseline == StateMigrations.Current, "baseline stamped at 2");
+    Check(state.LastScheduledRunUtc == scheduled && state.LastRunCompletedUtc == finished && state.ActiveRun == RunKind.None
+          && state.LastFullScanDate == "2026-12-01" && !state.FullScanActive && !state.RunFullScanNow && !state.HasPassStartSnapshot
+          && state.RunStartedUtc == finished && state.PendingTriggerKeys.Count == 0,
+        "the schedule and the pass are unchanged by the flag");
+    var again = StateMigrations.Apply(state, Array.Empty<string>());
+    Check(!again.Applied && !again.CatchUp && state.LastScheduledRunUtc == scheduled && state.PendingTriggerKeys.Count == 0,
+        "the same baseline does not fire again");
+
+    var hl2 = new InstallLayout.Walk
+    {
+        Key = "L|220",
+        AppKeys = { "L|220", "L|340", "L|380", "L|420" },
+        Apps =
+        {
+            Acf("220", "Half-Life 2", "Half-Life 2", 4, "9"),
+            Acf("340", "Lost Coast", "Half-Life 2", 68, "3"),
+            Acf("380", "Episode One", "Half-Life 2", 68, "4"),
+            Acf("420", "Episode Two", "Half-Life 2", 68, "5"),
+        },
+        Roots = { @"C:\Half-Life 2" },
+    };
+    var portal = new InstallLayout.Walk
+    {
+        Key = "L|400",
+        AppKeys = { "L|400" },
+        Apps = { Acf("400", "Portal", "Portal", 4, "8") },
+        Roots = { @"C:\Portal" },
+    };
+    var ost = new InstallLayout.Walk
+    {
+        Key = "L|571010",
+        AppKeys = { "L|571010" },
+        Apps = { Acf("571010", "ASTRONEER Soundtrack", "ASTRONEER Soundtrack", 4, "2") },
+        Roots = { @"C:\music\ASTRONEER Soundtrack" },
+    };
+    var withWorkshop = new InstallLayout.Walk
+    {
+        Key = "L|570",
+        AppKeys = { "L|570" },
+        Apps = { Acf("570", "Game", "Game", 4, "7") },
+        Roots = { @"C:\common\Game", @"C:\workshop\content\570" },
+        WorkshopRoots = { @"C:\workshop\content\570" },
+    };
+    var already = new InstallLayout.Walk
+    {
+        Key = "L|10",
+        AppKeys = { "L|10" },
+        Apps = { Acf("10", "Queued", "Queued", 4, "1") },
+        Roots = { @"C:\Queued" },
+    };
+    var log = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["L|220"] = "9", ["L|400"] = "8", ["L|570"] = "7" };
+    var plan = CatchUp.Reconcile(
+        new[] { hl2, portal, ost, withWorkshop, already },
+        key => log.TryGetValue(key, out var b) ? b : null,
+        _ => false,
+        new[] { "L|10" },
+        queueExtraRootsOnDoneInstalls: true);
+    Check(plan.QueueKeys.Count == 2 && plan.QueueKeys.Contains("L|571010") && plan.QueueKeys.Contains("L|570"),
+        "queues the soundtrack and the game whose workshop was never walked, and nothing already done or already pending");
+    Check(!plan.QueueKeys.Contains("L|220") && !plan.QueueKeys.Contains("L|400") && !plan.QueueKeys.Contains("L|10"), "done folders and an already pending key stay out");
+    Check(plan.MarkComplete.Select(c => c.Key).OrderBy(k => k).SequenceEqual(new[] { "L|340", "L|380", "L|420" }),
+        "HL2 episodes are marked complete through the shared folder");
+    var run = new RunState { LastScheduledRunUtc = scheduled, LastRunCompletedUtc = finished, ActiveRun = RunKind.None, PendingTriggerKeys = { "L|10" }, HasLastKnownSteamState = true };
+    var gameLog = new GameLog();
+    gameLog.Steam["L|220"] = new GameLogEntry { BuildId = "9", Name = "Half-Life 2" };
+    CatchUp.ApplyPlan(run, gameLog, plan);
+    Check(run.LastScheduledRunUtc == scheduled && run.LastRunCompletedUtc == finished && run.ActiveRun == RunKind.None, "applying the plan leaves the schedule alone");
+    Check(run.PendingTriggerKeys.Count == 3 && gameLog.Steam.ContainsKey("L|340") && gameLog.Steam["L|340"].BuildId == "3", "leftovers are queued and the episodes are recorded done");
 }
 
 static void LaunchPolicyRules()
