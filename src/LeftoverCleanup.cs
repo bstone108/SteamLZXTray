@@ -62,7 +62,7 @@ internal static class LeftoverCleanup
     /// <summary>
     /// The extraction folder to keep for the running build. The host extracts to &lt;base&gt;\&lt;bundle ID&gt;, so the bundle ID read from
     /// our own exe names it exactly. Failing that, the folder a loaded native library came from. A self-contained build
-    /// then falls back to the newest folder. A framework-dependent build usually has no unpack folder, so it does not use
+    /// then falls back to the newest folder. A noframework build usually has no unpack folder, so it does not use
     /// that fallback (which would otherwise keep a leftover folder from a previous self-contained install).
     /// </summary>
     public static string? KeepExtractDir(string extractBase, string? bundleId, string? loadedDir, AppFlavor flavor = AppFlavor.SelfContained)

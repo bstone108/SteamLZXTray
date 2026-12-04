@@ -9,7 +9,7 @@ namespace SteamLZXTray;
 
 /// <summary>
 /// Background auto-update from GitHub Releases (latest, non-draft, non-prerelease).
-/// Downloads this build's flavor of the exe (SteamLZXTray.exe or SteamLZXTray-framework.exe) plus SHA256SUMS.txt, verifies and stages them, then runs an <see cref="UpdateHandoff"/>:
+/// Downloads this build's flavor of the exe (SteamLZXTray.exe or SteamLZXTray-noframework.exe, falling back to the older SteamLZXTray-framework.exe name) plus SHA256SUMS.txt, verifies and stages them, then runs an <see cref="UpdateHandoff"/>:
 /// wait for the window to close, pause after the current file, and only then launch the staged exe with --update
 /// (installer mode), which stops this already-paused instance, replaces the exe and relaunches.
 /// A handoff that was started but never finished (killed, reboot) is resumed at the next start before any work runs.
@@ -207,17 +207,26 @@ internal sealed class Updater : IDisposable
             if (RequiredVersion is Version need && remote < need)
             { SetResult($"latest release {tag} is older than {Versions.Format(need)}, which the data needs; not installing"); return null; }
 
-            string exeName = Flavors.ReleaseExeName(AppInfo.Flavor);
-            string? exeUrl = null, sumsUrl = null;
+            string? exeName = null, exeUrl = null, sumsUrl = null;
+            var assetNames = new List<string>();
+            var assetUrls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
                 foreach (var a in assets.EnumerateArray())
                 {
                     string name = a.TryGetProperty("name", out var nm) ? nm.GetString() ?? "" : "";
                     string url = a.TryGetProperty("browser_download_url", out var u) ? u.GetString() ?? "" : "";
-                    if (name.Equals(exeName, StringComparison.OrdinalIgnoreCase)) exeUrl = url;
-                    else if (name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) sumsUrl = url;
+                    if (name.Length == 0) continue;
+                    assetNames.Add(name);
+                    assetUrls[name] = url;
+                    if (name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) sumsUrl = url;
                 }
-            if (exeUrl == null || sumsUrl == null) { SetResult($"{tag} is newer but its {exeName} / SHA256SUMS assets are incomplete; skipped"); return null; }
+            exeName = Flavors.PickReleaseExe(AppInfo.Flavor, assetNames);
+            if (exeName == null || !assetUrls.TryGetValue(exeName, out exeUrl) || string.IsNullOrEmpty(exeUrl) || sumsUrl == null)
+            {
+                string wanted = string.Join(" or ", Flavors.ReleaseExeNames(AppInfo.Flavor));
+                SetResult($"{tag} is newer but its {wanted} / SHA256SUMS assets are incomplete; skipped");
+                return null;
+            }
 
             if (!(_host.AutoInstallAllowed || forceInstall))
             {
@@ -226,7 +235,7 @@ internal sealed class Updater : IDisposable
                 return tag;
             }
 
-            var staged = await DownloadAndVerify(http, tag, exeUrl, sumsUrl);
+            var staged = await DownloadAndVerify(http, tag, exeName, exeUrl, sumsUrl);
             if (staged != null) OfferHandoff(staged, skipWindowWait: forceInstall || RequiredVersion != null);
             return tag;
         }
@@ -245,7 +254,7 @@ internal sealed class Updater : IDisposable
     }
 
     /// <summary>Download (or reuse a previously staged copy) and verify. Null if verification failed.</summary>
-    private async Task<StagedUpdate?> DownloadAndVerify(HttpClient http, string tag, string exeUrl, string sumsUrl)
+    private async Task<StagedUpdate?> DownloadAndVerify(HttpClient http, string tag, string exeName, string exeUrl, string sumsUrl)
     {
         var staged = new StagedUpdate(tag, Path.Combine(UpdatesDir, tag.TrimStart('v', 'V')));
         Directory.CreateDirectory(staged.Dir);
@@ -253,7 +262,6 @@ internal sealed class Updater : IDisposable
         // Reuse a previously staged, already-verified copy when it still matches the local SHA256SUMS.
         if (TryVerifyStaged(staged.Exe, staged.Sums, out _, out _)) return staged;
 
-        string exeName = Flavors.ReleaseExeName(AppInfo.Flavor);
         Log.Write($"Downloading update {tag} ({exeName}) to {staged.Dir}");
         SetProgress($"downloading {tag}...");
         await Download(http, sumsUrl, staged.Sums);

@@ -49,6 +49,7 @@ var tests = new (string Name, Action Body)[]
     ("Manual launch policy: newer stages, same shows, older never goes backwards (pending counts)", LaunchPolicyRules),
     ("Manual launch policy: same or higher version of the other flavor may switch; never downgrade", LaunchPolicyFlavorSwitch),
     ("Release assets: SHA256SUMS lookup by flavor filename; local sums always name SteamLZXTray.exe", ReleaseAssetSums),
+    ("Release assets: noframework name is preferred, with a fallback to the old framework name; both flavor stamps are the same flavor", ReleaseAssetNameFallbackAndFlavorAlias),
     ("Instance link protocol: HELLO/SHOW/STAGED requests and replies", InstanceLinkProtocol),
     ("Instance link over a real named pipe: version exchange and staged offer", InstanceLinkPipe),
     ("Instance link: no running copy (or a pre-link build) -> null, so the launched copy falls back", InstanceLinkAbsent),
@@ -1161,24 +1162,77 @@ static void LaunchPolicyFlavorSwitch()
 static void ReleaseAssetSums()
 {
     Check(Flavors.ReleaseExeName(AppFlavor.SelfContained) == "SteamLZXTray.exe", "self-contained asset name stays SteamLZXTray.exe");
-    Check(Flavors.ReleaseExeName(AppFlavor.Framework) == "SteamLZXTray-framework.exe", "framework asset name");
+    Check(Flavors.ReleaseExeName(AppFlavor.Framework) == "SteamLZXTray-noframework.exe", "noframework asset name");
     string sums = """
         aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  SteamLZXTray.exe
-        1111222233334444555566667777888811112222333344445555666677778888  SteamLZXTray-framework.exe
+        1111222233334444555566667777888811112222333344445555666677778888  SteamLZXTray-noframework.exe
         9999aaaabbbbcccc9999aaaabbbbcccc9999aaaabbbbcccc9999aaaabbbbcccc  SteamLZXTray-2026.12.03.01-win-x64.zip
         """;
     Check(Flavors.HashOf(sums, "SteamLZXTray.exe") == "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899", "hash of the self-contained exe");
-    Check(Flavors.HashOf(sums, "SteamLZXTray-framework.exe") == "1111222233334444555566667777888811112222333344445555666677778888", "hash of the framework exe, not the other one");
+    Check(Flavors.HashOf(sums, "SteamLZXTray-noframework.exe") == "1111222233334444555566667777888811112222333344445555666677778888", "hash of the noframework exe, not the other one");
     Check(Flavors.HashOf(sums, "missing.exe") == null, "unknown name");
-    Check(Flavors.HashOf("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef *SteamLZXTray-framework.exe\n", "SteamLZXTray-framework.exe")
+    Check(Flavors.HashOf("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef *SteamLZXTray-noframework.exe\n", "SteamLZXTray-noframework.exe")
         == "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "GNU binary-mode *filename");
     Check(Flavors.LocalSums("AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899")
         == "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  SteamLZXTray.exe\n", "staged sums always use the install name");
     Check(Flavors.Parse(null) == AppFlavor.SelfContained && Flavors.Parse("") == AppFlavor.SelfContained
         && Flavors.Parse("flavor=selfcontained") == AppFlavor.SelfContained
+        && Flavors.Parse("flavor=noframework") == AppFlavor.Framework
+        && Flavors.Parse("noframework") == AppFlavor.Framework
+        && Flavors.Parse("flavor=noframework; other") == AppFlavor.Framework, "flavor stamps, including Comments-style flavor=");
+}
+
+static void ReleaseAssetNameFallbackAndFlavorAlias()
+{
+    const string scHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const string newHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const string oldHash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    // Transition sums (both names, identical bytes in a real release; different hashes here so we can see which name was chosen).
+    string both = scHash + "  SteamLZXTray.exe\n" + newHash + "  SteamLZXTray-noframework.exe\n" + oldHash + "  SteamLZXTray-framework.exe\n";
+    string onlyOld = scHash + "  SteamLZXTray.exe\n" + oldHash + "  SteamLZXTray-framework.exe\n";
+    string onlyNew = scHash + "  SteamLZXTray.exe\n" + newHash + "  SteamLZXTray-noframework.exe\n";
+
+    Check(Flavors.PickReleaseExe(AppFlavor.SelfContained, new[] { "SteamLZXTray-noframework.exe", "SteamLZXTray.exe", "SHA256SUMS.txt" }) == "SteamLZXTray.exe",
+        "self-contained still picks SteamLZXTray.exe even when the noframework name is listed first");
+    Check(Flavors.PickReleaseExe(AppFlavor.Framework, new[] { "SteamLZXTray.exe", "SteamLZXTray-framework.exe", "SteamLZXTray-noframework.exe" }, acceptLegacyFrameworkAsset: true)
+        == "SteamLZXTray-noframework.exe", "with both names present, the noframework name is preferred");
+    Check(Flavors.PickReleaseExe(AppFlavor.Framework, new[] { "SteamLZXTray.exe", "SteamLZXTray-framework.exe", "SHA256SUMS.txt" }, acceptLegacyFrameworkAsset: true)
+        == "SteamLZXTray-framework.exe", "if only the old name is on the release, the transition updater falls back to it");
+    Check(Flavors.PickReleaseExe(AppFlavor.Framework, new[] { "SteamLZXTray.exe", "SteamLZXTray-framework.exe" }, acceptLegacyFrameworkAsset: false) == null,
+        "the final updater does not fall back to the old name");
+    Check(Flavors.PickReleaseExe(AppFlavor.Framework, new[] { "SteamLZXTray.exe", "SteamLZXTray-noframework.exe" }, acceptLegacyFrameworkAsset: false)
+        == "SteamLZXTray-noframework.exe", "the final updater finds the new name");
+    Check(Flavors.HashOf(both, "SteamLZXTray-noframework.exe") == newHash && Flavors.HashOf(both, "SteamLZXTray-framework.exe") == oldHash,
+        "SHA256SUMS can list both names; HashOf returns the matching line");
+    Check(Flavors.HashOf(onlyOld, "SteamLZXTray-noframework.exe") == null && Flavors.HashOf(onlyOld, "SteamLZXTray-framework.exe") == oldHash,
+        "a release that only has the old name still hashes under that name");
+    Check(Flavors.HashOf(onlyNew, "SteamLZXTray-framework.exe") == null && Flavors.HashOf(onlyNew, "SteamLZXTray-noframework.exe") == newHash,
+        "a final release that only has the new name has no old-name hash");
+    Check(Flavors.AcceptLegacyFrameworkAsset, "this transition build enables the old-name fallback");
+
+    Check(Flavors.Format(AppFlavor.Framework) == "noframework", "this build writes the noframework stamp");
+    Check(Flavors.Parse("framework") == AppFlavor.Framework
         && Flavors.Parse("flavor=framework") == AppFlavor.Framework
-        && Flavors.Parse("framework") == AppFlavor.Framework
-        && Flavors.Parse("flavor=framework; other") == AppFlavor.Framework, "flavor stamps, including Comments-style flavor=");
+        && Flavors.Parse("flavor=framework; other") == AppFlavor.Framework
+        && Flavors.Parse("noframework") == AppFlavor.Framework
+        && Flavors.Parse("flavor=noframework") == AppFlavor.Framework
+        && Flavors.Parse("framework-dependent") == AppFlavor.Framework,
+        "old framework stamp and new noframework stamp are the same flavor");
+    Check(Flavors.Parse("framework") == Flavors.Parse("noframework"), "alias equality");
+    var fw = AppFlavor.Framework;
+    var sc = AppFlavor.SelfContained;
+    var v05 = new Version(2026, 12, 3, 5);
+    Check(LaunchPolicy.Decide(v05, fw, v05, fw, null, null) == LaunchDecision.Same,
+        "same version, same flavor enum (whether the peer stamped framework or noframework) -> show window, not a switch");
+    Check(LaunchPolicy.Decide(v05, fw, v05, sc, null, null) == LaunchDecision.SwitchFlavor, "self-contained vs noframework is still a flavor switch");
+    Check(!Flavors.Prefer(v05, fw, v05, fw) && Flavors.Prefer(v05, fw, v05, sc), "Prefer treats the two stamps as the same flavor, not a switch");
+
+    var helloOld = InstanceLink.ParseHello("VERSION 2026.12.03.04 - 1234 framework -");
+    var helloNew = InstanceLink.ParseHello("VERSION 2026.12.03.05 - 1234 noframework -");
+    Check(helloOld != null && helloNew != null
+        && helloOld.RunningFlavor == AppFlavor.Framework && helloNew.RunningFlavor == AppFlavor.Framework,
+        "pipe/HELLO: old framework token and new noframework token both parse as the noframework flavor");
 }
 
 static void ExtractFolderFrameworkDependent()
