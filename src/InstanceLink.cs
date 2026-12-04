@@ -174,10 +174,10 @@ internal sealed class InstanceLinkServer : IDisposable
             try
             {
                 next ??= NewPipe();
-                using var pipe = next;
+                var pipe = next;
                 await pipe.WaitForConnectionAsync(ct);
                 next = NewPipe();
-                await AnswerAsync(pipe, ct);
+                await AnswerAndCloseAsync(pipe, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
@@ -190,6 +190,14 @@ internal sealed class InstanceLinkServer : IDisposable
             }
         }
         try { next?.Dispose(); } catch { }
+    }
+
+    /// <summary>A client that hangs up or breaks its pipe ends only its own connection, never the listener queued behind it.</summary>
+    private async Task AnswerAndCloseAsync(NamedPipeServerStream pipe, CancellationToken ct)
+    {
+        try { await AnswerAsync(pipe, ct); }
+        catch (Exception ex) when (ex is IOException || (ex is OperationCanceledException && !ct.IsCancellationRequested)) { }
+        finally { try { pipe.Dispose(); } catch { } }
     }
 
     private async Task AnswerAsync(NamedPipeServerStream pipe, CancellationToken ct)
