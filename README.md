@@ -10,9 +10,9 @@ Three exes for Windows 10/11 x64 (unsigned, so SmartScreen may warn on first lau
 
 ## Download
 Get the latest build from **[Releases](https://github.com/bstone108/SteamLZXTray/releases/latest)**:
-- `SteamLZXTray.exe`: the native installer. Run it if you are not sure which build you need; a status window shows progress and closes when the handoff is done.
-- `SteamLZXTray-withframework.exe`: the self-contained app. Run it once to install.
-- `SteamLZXTray-noframework.exe`: the smaller noframework app (needs the runtime above).
+- `SteamLZXTray.exe`: the native installer. If you don't know which one you need, pick me and I'll figure it out, download it and install for you!
+- `SteamLZXTray-withframework.exe`: includes .NET, works on any Windows.
+- `SteamLZXTray-noframework.exe`: smaller, needs the .NET 8 Desktop Runtime.
 - `SteamLZXTray-<version>-win-x64-withframework.zip` and `SteamLZXTray-<version>-win-x64-noframework.zip`: the matching app exe plus README and LICENSE.
 - `SHA256SUMS.txt`: checksums for every asset. Check with `certutil -hashfile SteamLZXTray-withframework.exe SHA256` (or the file you actually downloaded).
 

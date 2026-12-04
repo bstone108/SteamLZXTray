@@ -21,16 +21,13 @@ internal sealed class IdleMonitor : IDisposable
     private readonly HashSet<string> _wantedDrives = new(StringComparer.OrdinalIgnoreCase);
 
     private long _lastIdle, _lastKernel, _lastUser;
-    private ulong _lastOwnIo;
-    private long _lastAttributed;
-    private long _attributedBytes; // bytes we know we read/wrote (WOF writes may not show in process counters)
+    private readonly OwnIoAccounting _ownIo = new();
     private DateTime _lastSample = DateTime.UtcNow;
 
     private volatile string[] _gameRoots = Array.Empty<string>();
     private readonly int _ownPid = Environment.ProcessId;
 
     private double _cpuPercent;
-    private double _ownIoBytesPerSec;
     private TimeSpan _lastOwnCpu = Process.GetCurrentProcess().TotalProcessorTime;
     private readonly Dictionary<string, double> _diskSmoothed = new(StringComparer.OrdinalIgnoreCase);
     // One field for "is a game in front" and "why", so readers never see one without the other.
@@ -50,7 +47,20 @@ internal sealed class IdleMonitor : IDisposable
         _thread.Start();
     }
 
-    public void AddAttributedIo(long bytes) => Interlocked.Add(ref _attributedBytes, bytes);
+    /// <summary>
+    /// Credit bytes of our own work (typically after a compact or decompress). WOF writes often
+    /// appear on the volume under System, not in this process's counters, so they would otherwise
+    /// stay in the smoothed "other" I/O and make WaitForIdle pause after every file.
+    /// </summary>
+    public void AddAttributedIo(long bytes)
+    {
+        _ownIo.AddCredit(bytes);
+        lock (_lock)
+        {
+            foreach (var k in _diskSmoothed.Keys.ToList())
+                _diskSmoothed[k] = 0;
+        }
+    }
 
     public void SetGameRoots(IEnumerable<string> roots)
     {
@@ -91,7 +101,7 @@ internal sealed class IdleMonitor : IDisposable
         try { Native.PdhOpenQueryW(null, IntPtr.Zero, out _query); } catch (Exception ex) { Log.Write("PDH unavailable: " + ex.Message); }
         Native.GetSystemTimes(out _lastIdle, out _lastKernel, out _lastUser);
         Native.GetProcessIoCounters(Native.GetCurrentProcess(), out var io0);
-        _lastOwnIo = io0.ReadTransferCount + io0.WriteTransferCount;
+        _ownIo.ProcessRate(OwnIoAccounting.ProcessTransferCount(io0.ReadTransferCount, io0.WriteTransferCount, io0.OtherTransferCount), 1);
         while (!_stop)
         {
             Thread.Sleep(1000);
@@ -122,19 +132,16 @@ internal sealed class IdleMonitor : IDisposable
             OtherCpuSmoothed = OtherCpuSmoothed * 0.75 + other * 0.25;
         }
 
-        // Own I/O: max(process counters, bytes we attributed to ourselves)
+        // Own process I/O (Read+Write+Other). WOF/System leftovers are excluded via credit below.
+        double procRate = 0;
         if (Native.GetProcessIoCounters(Native.GetCurrentProcess(), out var io))
         {
-            ulong cur = io.ReadTransferCount + io.WriteTransferCount;
-            double procRate = (cur - _lastOwnIo) / secs;
-            _lastOwnIo = cur;
-            long attr = Interlocked.Read(ref _attributedBytes);
-            double attrRate = (attr - _lastAttributed) / secs;
-            _lastAttributed = attr;
-            _ownIoBytesPerSec = Math.Max(procRate, attrRate);
+            ulong cur = OwnIoAccounting.ProcessTransferCount(io.ReadTransferCount, io.WriteTransferCount, io.OtherTransferCount);
+            procRate = _ownIo.ProcessRate(cur, secs);
         }
 
         // Disk counters
+        var totals = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         if (_query != IntPtr.Zero)
         {
             string[] wanted;
@@ -148,7 +155,6 @@ internal sealed class IdleMonitor : IDisposable
             }
             if (Native.PdhCollectQueryData(_query) == 0)
             {
-                double own = _ownIoBytesPerSec;
                 lock (_lock)
                     foreach (var kv in _diskCounters)
                     {
@@ -158,12 +164,22 @@ internal sealed class IdleMonitor : IDisposable
                         {
                             double total = Math.Max(0, v.doubleValue);
                             _diskBytesPerSec[kv.Key] = total;
-                            double otherNow = Math.Max(0, total - own); // exclude our own I/O
-                            _diskSmoothed[kv.Key] = _diskSmoothed.TryGetValue(kv.Key, out var prev) ? prev * 0.6 + otherNow * 0.4 : otherNow;
+                            totals[kv.Key] = total;
                         }
                     }
             }
         }
+
+        double maxLeftover = 0;
+        foreach (var total in totals.Values)
+            maxLeftover = Math.Max(maxLeftover, Math.Max(0, total - procRate));
+        double creditRate = _ownIo.ConsumeCreditRate(maxLeftover, secs);
+        lock (_lock)
+            foreach (var kv in totals)
+            {
+                double otherNow = OwnIoAccounting.OtherRate(kv.Value, procRate, creditRate);
+                _diskSmoothed[kv.Key] = _diskSmoothed.TryGetValue(kv.Key, out var prev) ? prev * 0.6 + otherNow * 0.4 : otherNow;
+            }
 
         // Foreground game
         _gameReason = DetectGame();

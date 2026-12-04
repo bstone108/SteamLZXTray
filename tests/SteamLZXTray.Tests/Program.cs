@@ -62,6 +62,7 @@ var tests = new (string Name, Action Body)[]
     ("Cleanup keeps the running build's extraction folder: bundle ID read from the exe, else loaded folder, else newest", ExtractFolderToKeep),
     ("Cleanup of a framework-dependent build: no newest-folder fallback, leftover unpack folders are removed", ExtractFolderFrameworkDependent),
     ("Flavor switch: noframework removes all unpack folders and known leftover runtime files in the install dir; self-contained keeps only its unpack folder; user data is never touched", FlavorSwitchRuntimeCleanup),
+    ("Self-I/O exclusion: WOF/System leftover is not counted as other processes; same for every published name and a renamed exe", SelfIoExclusionIgnoresExecutableName),
 };
 
 int failed = 0;
@@ -1556,6 +1557,98 @@ static void FlavorSwitchRuntimeCleanup()
         Check(toSc.InUse == 0, "no files in use");
     }
     finally { try { Directory.Delete(root, true); } catch { } }
+}
+
+
+static void SelfIoExclusionIgnoresExecutableName()
+{
+    // Own-I/O exclusion uses process counters plus attributed credit, never the exe name.
+    // WOF compact I/O often appears on the volume under System; a one-second credit spike
+    // left the smoothed "other" I/O high, so WaitForIdle paused after every file.
+    const double mb = 1048576.0;
+    const double threshold = 50 * mb; // default DriveThresholdMBps
+
+    string[] names =
+    {
+        AssetNames.InstallerExe,
+        AssetNames.WithFrameworkExe,
+        AssetNames.FrameworkExe,
+        "SteamLZXTray-framework.exe",
+        "SteamLZXTray-selfcontained.exe",
+        "renamed-copy.exe",
+        "dotnet.exe",
+    };
+    foreach (var want in Flavors.ReleaseExeNames(AppFlavor.SelfContained).Concat(Flavors.ReleaseExeNames(AppFlavor.Framework)))
+        Check(names.Contains(want), "published flavor exe is in the self-I/O name list: " + want);
+
+    foreach (var name in names)
+    {
+        var acc = new OwnIoAccounting();
+        ulong proc = 0;
+        acc.ProcessRate(proc, 1); // seed, like IdleMonitor startup
+
+        // During compact: volume 80 MB/s (mostly System/WOF), process counters 5 MB/s, no credit yet.
+        double smoothed = 0;
+        bool have = false;
+        for (int i = 0; i < 3; i++)
+        {
+            proc += (ulong)(5 * mb);
+            double procRate = acc.ProcessRate(proc, 1);
+            double total = 80 * mb;
+            double creditRate = acc.ConsumeCreditRate(Math.Max(0, total - procRate), 1);
+            double otherNow = OwnIoAccounting.OtherRate(total, procRate, creditRate);
+            smoothed = have ? smoothed * 0.6 + otherNow * 0.4 : otherNow;
+            have = true;
+            Check(otherNow > threshold, name + ": during compact, System I/O still looks like other until the file is attributed");
+        }
+        Check(smoothed > threshold, name + ": without a reset, the EMA of other I/O would still be high when WaitForIdle runs after the file");
+
+        // After CompressLzx: credit the file's I/O and drop the EMA (IdleMonitor.AddAttributedIo).
+        acc.AddCredit((long)((5 * 3 + 80 * 3) * mb));
+        smoothed = 0;
+        Check(smoothed < threshold, name + ": WaitForIdle after the file must not see the during-file EMA as other I/O");
+
+        // Residual PDH lag: volume still shows 80 MB/s for 2 s, process is quiet.
+        for (int i = 0; i < 2; i++)
+        {
+            double procRate = acc.ProcessRate(proc, 1);
+            double total = 80 * mb;
+            double creditRate = acc.ConsumeCreditRate(Math.Max(0, total - procRate), 1);
+            double otherNow = OwnIoAccounting.OtherRate(total, procRate, creditRate);
+            smoothed = smoothed * 0.6 + otherNow * 0.4;
+            Check(otherNow < threshold, name + ": residual WOF/System I/O after attributing the file must not count as other processes");
+            Check(smoothed < threshold, name + ": smoothed other I/O after the file must stay below the drive threshold");
+        }
+    }
+
+    // Process counters already include the I/O: do not also consume credit for it.
+    {
+        var acc = new OwnIoAccounting();
+        ulong proc = 0;
+        acc.ProcessRate(proc, 1);
+        acc.AddCredit((long)(40 * mb));
+        proc += (ulong)(40 * mb);
+        double procRate = acc.ProcessRate(proc, 1);
+        double total = 40 * mb;
+        double creditRate = acc.ConsumeCreditRate(Math.Max(0, total - procRate), 1);
+        Check(creditRate == 0, "credit is not consumed when process counters already account for the I/O");
+        Check(OwnIoAccounting.OtherRate(total, procRate, creditRate) == 0, "other I/O is zero when the volume matches our process counters");
+    }
+
+    // Unused credit expires and must not hide a later game's I/O.
+    {
+        var acc = new OwnIoAccounting();
+        acc.ProcessRate(0, 1);
+        acc.AddCredit((long)(200 * mb));
+        for (int i = 0; i < OwnIoAccounting.CreditTtlSamples; i++)
+            acc.ConsumeCreditRate(0, 1);
+        double creditRate = acc.ConsumeCreditRate(80 * mb, 1);
+        Check(creditRate == 0, "expired credit must not hide later other I/O");
+        Check(OwnIoAccounting.OtherRate(80 * mb, 0, creditRate) > threshold,
+            "a later game's I/O is still visible after own-I/O credit expires");
+    }
+
+    Check(OwnIoAccounting.ProcessTransferCount(1, 2, 3) == 6, "process I/O includes OtherTransferCount");
 }
 
 sealed class FakeLinkHost : IInstanceLinkHost
