@@ -155,7 +155,10 @@ internal sealed partial class Engine
                 logMatches,
                 excluded,
                 _state.PendingTriggerKeys.Contains(queueKey, StringComparer.OrdinalIgnoreCase),
-                workshop);
+                workshop,
+                acf.StagingSize,
+                acf.BuildId,
+                acf.TargetBuildId);
             if (!queue) return false;
             _state.PendingTriggerKeys.Add(queueKey);
             _state.Save();

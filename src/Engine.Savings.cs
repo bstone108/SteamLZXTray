@@ -104,7 +104,7 @@ internal sealed partial class Engine
         }
         List<WorkUnit> todo;
         lock (_lock)
-            todo = units.Where(u => (u.Apps.Count == 0 || u.Apps.Any(a => SteamGameState.IsFullyInstalled(a.StateFlags)))
+            todo = units.Where(u => (u.Apps.Count == 0 || u.Apps.Any(a => SteamGameState.IsFullyInstalled(a)))
                                     && !LibraryDiscovery.IsUnitExcluded(settings, u)
                                     && !_state.GameSavings.ContainsKey(u.Key)).ToList();
         if (todo.Count == 0) return;

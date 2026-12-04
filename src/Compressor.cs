@@ -214,9 +214,12 @@ internal static class FileOps
                 FpAlgorithm = Native.FILE_PROVIDER_COMPRESSION_LZX,
                 FpFlags = 0,
             };
-            bool ok = Native.DeviceIoControl(h, Native.FSCTL_SET_EXTERNAL_BACKING, ref input,
-                Marshal.SizeOf<Native.WOF_FILE_LZX_INPUT>(), IntPtr.Zero, 0, out _, IntPtr.Zero);
-            err = ok ? 0 : Marshal.GetLastWin32Error();
+            // WOF refuses an already-sparse source. A fully allocated sparse file (no holes) is cleared
+            // with FSCTL_SET_SPARSE SetSparse=false and the SET is tried once more. A file with holes is not.
+            bool sparse = IsSparseFile(path);
+            bool fullyAllocated = FileWalk.IsFullyAllocated(size, before);
+            err = SetLzxBacking(h, input, sparse, fullyAllocated);
+            bool ok = err == 0;
 
             // Restore original timestamps so last-modified times stay the same.
             // After SetFileTime on a handle, NTFS will not auto-update those times on close.
@@ -257,6 +260,34 @@ internal static class FileOps
         }
         saved = WofInfo.SavedBytes(before, after);
         return CompressResult.Compressed;
+    }
+
+    private static bool IsSparseFile(string path)
+    {
+        uint attr = Native.GetFileAttributesW(Native.Long(path));
+        return attr != Native.INVALID_FILE_ATTRIBUTES && (attr & Native.FILE_ATTRIBUTE_SPARSE_FILE) != 0;
+    }
+
+    /// <summary>
+    /// FSCTL_SET_SPARSE with SetSparse = 0. A null input would set the flag. Safe only when the file has no holes;
+    /// the caller checks that. Requires write data or write attributes, which the exclusive open has.
+    /// </summary>
+    private static bool ClearSparse(SafeFileHandle h)
+    {
+        var buf = new Native.FILE_SET_SPARSE_BUFFER { SetSparse = 0 };
+        return Native.DeviceIoControl(h, Native.FSCTL_SET_SPARSE, ref buf, 1, IntPtr.Zero, 0, out _, IntPtr.Zero);
+    }
+
+    private static int SetLzxBacking(SafeFileHandle h, Native.WOF_FILE_LZX_INPUT input, bool sparse, bool fullyAllocated)
+    {
+        return FileWalk.Apply(sparse, fullyAllocated, clearFirst =>
+        {
+            if (clearFirst && !ClearSparse(h)) return Marshal.GetLastWin32Error();
+            var local = input;
+            bool setOk = Native.DeviceIoControl(h, Native.FSCTL_SET_EXTERNAL_BACKING, ref local,
+                Marshal.SizeOf<Native.WOF_FILE_LZX_INPUT>(), IntPtr.Zero, 0, out _, IntPtr.Zero);
+            return setOk ? 0 : Marshal.GetLastWin32Error();
+        });
     }
 
     /// <summary>Undo a SET that saved nothing (best effort, preserves timestamps).</summary>

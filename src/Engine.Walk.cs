@@ -213,10 +213,6 @@ internal sealed partial class Engine
         return true;
     }
 
-    /// <summary>Attributes that mean "not an ordinary file we should compress" (NTFS-compressed, encrypted, cloud, sparse).</summary>
-    private const uint SkipAttributes = Native.FILE_ATTRIBUTE_COMPRESSED | Native.FILE_ATTRIBUTE_ENCRYPTED | Native.FILE_ATTRIBUTE_OFFLINE
-        | Native.FILE_ATTRIBUTE_RECALL_ON_OPEN | Native.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | Native.FILE_ATTRIBUTE_SPARSE_FILE;
-
     /// <summary>Tally a file the walk passed over and record progress.</summary>
     private bool Skipped(string rel, ref int counter)
     {
@@ -236,14 +232,24 @@ internal sealed partial class Engine
         lock (_lock) { _curFile = rel; _state.RunFilesProcessed++; }
         ctx.Seen++;
 
-        // Listing fast path (the tag is normally hidden by the WOF filter, so most files take the real query below).
-        if (FileOps.IsWofCompressed(e)) return Skipped(rel, ref ctx.AlreadyCompressed);
-        if (e.Size < ctx.MinSize || e.IsReparse || (e.Attributes & SkipAttributes) != 0
-            || _skip.ShouldSkip(full, e.Size, e.MtimeTicks))
-            return Skipped(rel, ref ctx.SkippedOther);
-
-        // Real per-file WOF query (FSCTL_GET_EXTERNAL_BACKING): already-compressed files are skipped without a SET.
-        if (WofInfo.IsBacked(FileOps.QueryWof(full, out _))) return Skipped(rel, ref ctx.AlreadyCompressed);
+        bool skipListed = _skip.ShouldSkip(full, e.Size, e.MtimeTicks);
+        bool wofListing = FileOps.IsWofCompressed(e);
+        // The listing tag is normally hidden by the WOF filter, so most files take the real query below.
+        // A WOF file is also sparse with a small allocation; ask WOF before treating that as a hole.
+        bool obviousSkip = e.Size < ctx.MinSize || e.IsReparse || (e.Attributes & FileWalk.HardSkip) != 0 || skipListed;
+        bool wof = wofListing;
+        long allocation = -1;
+        if (!obviousSkip && !wof)
+        {
+            wof = WofInfo.IsBacked(FileOps.QueryWof(full, out _));
+            if (!wof && (e.Attributes & FileWalk.Sparse) != 0)
+                allocation = Native.CompressedSize(full);
+        }
+        switch (FileWalk.Classify(e.Attributes, e.Size, ctx.MinSize, e.IsReparse, e.ReparseTag, skipListed, wof, allocation))
+        {
+            case FileWalkKind.AlreadyCompressed: return Skipped(rel, ref ctx.AlreadyCompressed);
+            case FileWalkKind.Skip: return Skipped(rel, ref ctx.SkippedOther);
+        }
 
         // Last check immediately before the kernel call: a box checked during WaitForIdle must not compress.
         if (LibraryDiscovery.IsUnitExcluded(Settings, ctx.Unit))

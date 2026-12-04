@@ -18,6 +18,9 @@ internal static class SteamUpdateQueue
     /// <param name="excluded">True if this game is on the Exclusion list.</param>
     /// <param name="alreadyPending">True if the game is already on the pending-trigger queue.</param>
     /// <param name="workshop">Workshop fingerprint, or <see cref="SteamGameState.WorkshopBusy"/> while it is downloading.</param>
+    /// <param name="stagingSize">ACF StagingSize. Non-zero means Steam is still committing.</param>
+    /// <param name="buildId">Installed buildid.</param>
+    /// <param name="targetBuildId">ACF TargetBuildID. A different non-zero value means the new build is not committed yet.</param>
     public static bool ShouldQueue(
         int stateFlags,
         bool knownSame,
@@ -25,14 +28,28 @@ internal static class SteamUpdateQueue
         bool gameLogBuildMatches,
         bool excluded,
         bool alreadyPending,
-        string? workshop = null)
+        string? workshop = null,
+        long stagingSize = 0,
+        string? buildId = null,
+        string? targetBuildId = null)
     {
-        return SteamGameState.IsFullyInstalled(stateFlags)
+        return SteamGameState.IsFullyInstalled(stateFlags, stagingSize, buildId, targetBuildId)
             && !SteamGameState.IsWorkshopBusy(workshop)
             && !knownSame
             && !(!hasLastKnownBaseline && gameLogBuildMatches)
             && !excluded
             && !alreadyPending;
+    }
+
+    /// <summary>
+    /// A queued key is walked only when its manifest is settled. A custom folder, or a Steam key whose manifest
+    /// is gone, is not held. Mid-update games stay on the queue.
+    /// </summary>
+    public static bool ShouldStartTriggered(string key, SteamGameState? state)
+    {
+        if (!AppSettings.IsSteamExclusionKey(key)) return true;
+        if (state == null) return true;
+        return SteamGameState.IsFullyInstalled(state);
     }
 
     public sealed record Detection(string Key, SteamGameState State, string Why);
@@ -52,7 +69,7 @@ internal static class SteamUpdateQueue
         var found = new List<Detection>();
         foreach (var (key, now) in current)
         {
-            if (!SteamGameState.IsFullyInstalled(now.StateFlags)) continue; // still updating; the watcher will queue when it finishes
+            if (!SteamGameState.IsFullyInstalled(now)) continue; // still updating; the watcher will queue when it finishes
             if (SteamGameState.IsWorkshopBusy(now.Workshop)) continue;
             string? why = null;
             if (passSnapshot != null)

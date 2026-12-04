@@ -73,7 +73,7 @@ internal static class InstallLayout
         var apps = new List<AppInstall>();
         foreach (var a in acfs)
         {
-            if (a == null || !SteamGameState.IsFullyInstalled(a.StateFlags)) continue;
+            if (a == null || !SteamGameState.IsFullyInstalled(a)) continue;
             if (string.IsNullOrEmpty(a.AppId)) continue;
             string? install = ResolveInstallRoot(steamApps, a.InstallDir, directoryExists);
             string? workshop = null;

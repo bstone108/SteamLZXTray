@@ -44,6 +44,16 @@ internal sealed partial class Engine
     }
 
     private int _decompressPriorityDepth;
+    /// <summary>The "still updating" line is logged once per hold, not every 30 s.</summary>
+    private bool _loggedSteamHold;
+
+    private static bool SameKeys(List<string> a, List<string> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+            if (!a[i].Equals(b[i], StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
 
     private void EnterDecompressPriority()
     {
@@ -102,20 +112,64 @@ internal sealed partial class Engine
                 }
                 else if (_state.ActiveRun == RunKind.None)
                 {
-                    List<string>? triggered = null;
-                    lock (_lock)
+                    List<string> pending;
+                    lock (_lock) pending = _state.PendingTriggerKeys.ToList();
+                    if (pending.Count > 0)
                     {
-                        if (_state.PendingTriggerKeys.Count > 0)
+                        Dictionary<string, SteamGameState>? snap = null;
+                        try { snap = CaptureSteamSnapshot(Settings); }
+                        catch (Exception ex) { Log.Write("Could not read Steam manifests before a queued walk: " + ex.Message); }
+
+                        var ready = new List<string>();
+                        var hold = new List<string>();
+                        foreach (var key in pending)
                         {
-                            triggered = _state.PendingTriggerKeys
-                                .Where(k => !_settings.IsGameExcluded(k))
-                                .ToList();
-                            _state.PendingTriggerKeys.Clear();
-                            if (triggered.Count == 0) triggered = null;
-                            else _state.Save();
+                            bool excluded;
+                            lock (_lock) excluded = _settings.IsGameExcluded(key);
+                            if (excluded) continue;
+                            if (snap == null)
+                            {
+                                hold.Add(key);
+                                continue;
+                            }
+                            snap.TryGetValue(key, out var state);
+                            if (SteamUpdateQueue.ShouldStartTriggered(key, state)) ready.Add(key);
+                            else hold.Add(key);
+                        }
+
+                        lock (_lock)
+                        {
+                            var decided = new HashSet<string>(pending, StringComparer.OrdinalIgnoreCase);
+                            var held = new HashSet<string>(hold, StringComparer.OrdinalIgnoreCase);
+                            var kept = new List<string>();
+                            foreach (var k in _state.PendingTriggerKeys)
+                                if (!decided.Contains(k) || held.Contains(k)) kept.Add(k);
+                            if (!SameKeys(kept, _state.PendingTriggerKeys))
+                            {
+                                _state.PendingTriggerKeys = kept;
+                                _state.Save();
+                            }
+                        }
+
+                        if (ready.Count > 0)
+                        {
+                            _loggedSteamHold = false;
+                            StartRun(RunKind.Triggered, ready);
+                        }
+                        else if (_state.RunFullScanNow || ScheduleDue())
+                            StartRun(RunKind.Scheduled, null);
+                        else if (hold.Count > 0)
+                        {
+                            if (!_loggedSteamHold)
+                            {
+                                Log.Write($"Queued Steam update still in progress ({hold.Count} game(s)); waiting for the manifest to settle.");
+                                _loggedSteamHold = true;
+                            }
+                            SetPhase(Phase.Waiting, "Waiting for Steam to finish updating");
+                            _wake.WaitOne(TimeSpan.FromSeconds(30));
+                            continue;
                         }
                     }
-                    if (triggered != null) StartRun(RunKind.Triggered, triggered);
                     else if (_state.RunFullScanNow || ScheduleDue()) StartRun(RunKind.Scheduled, null);
                 }
 
@@ -229,7 +283,7 @@ internal sealed partial class Engine
         LibrariesChanged?.Invoke();
 
         RunKind kind = _state.ActiveRun;
-        units = units.Where(u => u.Apps.Count == 0 || u.Apps.Any(a => SteamGameState.IsFullyInstalled(a.StateFlags))).ToList();
+        units = units.Where(u => u.Apps.Count == 0 || u.Apps.Any(a => SteamGameState.IsFullyInstalled(a))).ToList();
         if (kind == RunKind.Triggered)
         {
             var set = new HashSet<string>(_state.TriggeredUnitKeys, StringComparer.OrdinalIgnoreCase);
@@ -419,12 +473,12 @@ internal sealed partial class Engine
         {
             foreach (var pair in AppPairs(u))
             {
-                if (!SteamGameState.IsFullyInstalled(pair.App.StateFlags)) continue;
+                if (!SteamGameState.IsFullyInstalled(pair.App)) continue;
                 if (!_gameLog.Steam.TryGetValue(pair.Key, out var e) || e.BuildId != pair.App.BuildId) return false;
                 if (!RunState.CountsForDisplay(_state.IgnoreGameLogForPass || _state.FullScanActive, _state.RunStartedUtc, e.CompletedUtc))
                     return false;
             }
-            return u.Apps.Any(a => SteamGameState.IsFullyInstalled(a.StateFlags));
+            return u.Apps.Any(a => SteamGameState.IsFullyInstalled(a));
         }
         if (!_gameLog.Folders.TryGetValue(u.Key, out var folder)) return false;
         return RunState.CountsForDisplay(_state.IgnoreGameLogForPass || _state.FullScanActive, _state.RunStartedUtc, folder.CompletedUtc);
@@ -434,12 +488,12 @@ internal sealed partial class Engine
     {
         if (u.Apps.Count > 0)
         {
-            if (u.Apps.All(a => !SteamGameState.IsFullyInstalled(a.StateFlags))) return true; // nothing ready to compress
+            if (u.Apps.All(a => !SteamGameState.IsFullyInstalled(a))) return true; // nothing ready to compress
             lock (_lock)
             {
                 foreach (var pair in AppPairs(u))
                 {
-                    if (!SteamGameState.IsFullyInstalled(pair.App.StateFlags)) continue;
+                    if (!SteamGameState.IsFullyInstalled(pair.App)) continue;
                     if (!_gameLog.Steam.TryGetValue(pair.Key, out var e) || e.BuildId != pair.App.BuildId) return false;
                     string fp = InstallLayout.ReadWorkshopFingerprint(pair.App.ManifestPath, pair.App.AppId);
                     if (SteamGameState.IsWorkshopBusy(fp)) continue; // install is done; the watcher queues when the download finishes
@@ -476,7 +530,7 @@ internal sealed partial class Engine
             foreach (var pair in AppPairs(u))
             {
                 var now = AcfInfo.Read(pair.App.ManifestPath);
-                if (now == null || !SteamGameState.IsFullyInstalled(now.StateFlags) || now.BuildId != pair.App.BuildId)
+                if (now == null || !SteamGameState.IsFullyInstalled(now) || now.BuildId != pair.App.BuildId)
                 {
                     Log.Write($"{pair.App.Name}: manifest changed during walk; not marking complete.");
                     continue;

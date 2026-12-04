@@ -53,6 +53,16 @@ internal static class Native
     public const uint FSCTL_SET_EXTERNAL_BACKING = 0x0009030C;    // fn 195
     public const uint FSCTL_GET_EXTERNAL_BACKING = 0x00090310;    // fn 196
     public const uint FSCTL_DELETE_EXTERNAL_BACKING = 0x00090314; // fn 197
+    /// <summary>CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_ANY_ACCESS). A null input sets sparse; clearing requires SetSparse = 0.</summary>
+    public const uint FSCTL_SET_SPARSE = 0x000900C4;
+    public const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+
+    /// <summary>One-byte FILE_SET_SPARSE_BUFFER. SetSparse 0 clears the flag.</summary>
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    public struct FILE_SET_SPARSE_BUFFER
+    {
+        public byte SetSparse;
+    }
     public const uint WOF_CURRENT_VERSION = 1;
     public const uint WOF_PROVIDER_FILE = 2;
     public const uint FILE_PROVIDER_CURRENT_VERSION = 1;
@@ -77,6 +87,15 @@ internal static class Native
     public static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode,
         ref WOF_FILE_LZX_INPUT lpInBuffer, int nInBufferSize, IntPtr lpOutBuffer, int nOutBufferSize,
         out int lpBytesReturned, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode,
+        ref FILE_SET_SPARSE_BUFFER lpInBuffer, int nInBufferSize, IntPtr lpOutBuffer, int nOutBufferSize,
+        out int lpBytesReturned, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint GetFileAttributesW(string lpFileName);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
