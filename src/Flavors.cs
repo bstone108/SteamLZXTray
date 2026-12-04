@@ -30,9 +30,9 @@ internal static class Flavors
 
     /// <summary>
     /// When true, a noframework updater also accepts the old SteamLZXTray-framework.exe asset name (tried after the new name).
-    /// The transition release sets this true and publishes both names; the following release sets it false and publishes only the new name.
+    /// The transition release (2026.12.03.05) set this true and published both names; this release sets it false and publishes only the new name.
     /// </summary>
-    public const bool AcceptLegacyFrameworkAsset = true;
+    public const bool AcceptLegacyFrameworkAsset = false;
 
     public static string Format(AppFlavor flavor) => flavor == AppFlavor.Framework ? FrameworkToken : SelfContainedToken;
 

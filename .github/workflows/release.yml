@@ -66,35 +66,24 @@ jobs:
           $v = '${{ steps.ver.outputs.version }}'
           New-Item -ItemType Directory -Force dist-release | Out-Null
           Copy-Item publish/SteamLZXTray.exe dist-release/SteamLZXTray.exe
-          # Transition: publish the new noframework name and a byte-identical copy under the old framework name
-          # so 2026.12.03.02–.04 framework builds can still find their update.
           Copy-Item publish-noframework/SteamLZXTray.exe dist-release/SteamLZXTray-noframework.exe
-          Copy-Item publish-noframework/SteamLZXTray.exe dist-release/SteamLZXTray-framework.exe
           $zipName = "SteamLZXTray-$v-win-x64.zip"
           $zipNf = "SteamLZXTray-$v-win-x64-noframework.zip"
-          $zipFw = "SteamLZXTray-$v-win-x64-framework.zip"
-          New-Item -ItemType Directory -Force zipstage, zipstage-nf, zipstage-fw | Out-Null
+          New-Item -ItemType Directory -Force zipstage, zipstage-nf | Out-Null
           Copy-Item publish/SteamLZXTray.exe, README.md, LICENSE zipstage/
           Compress-Archive -Path zipstage/* -DestinationPath "dist-release/$zipName" -Force
           Copy-Item dist-release/SteamLZXTray-noframework.exe zipstage-nf/SteamLZXTray-noframework.exe
           Copy-Item README.md, LICENSE zipstage-nf/
           Compress-Archive -Path zipstage-nf/* -DestinationPath "dist-release/$zipNf" -Force
-          Copy-Item dist-release/SteamLZXTray-framework.exe zipstage-fw/SteamLZXTray-framework.exe
-          Copy-Item README.md, LICENSE zipstage-fw/
-          Compress-Archive -Path zipstage-fw/* -DestinationPath "dist-release/$zipFw" -Force
           Push-Location dist-release
-          $lines = Get-ChildItem SteamLZXTray.exe, SteamLZXTray-noframework.exe, SteamLZXTray-framework.exe, $zipName, $zipNf, $zipFw | ForEach-Object {
+          $lines = Get-ChildItem SteamLZXTray.exe, SteamLZXTray-noframework.exe, $zipName, $zipNf | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
           }
           [IO.File]::WriteAllText("$PWD/SHA256SUMS.txt", (($lines -join "`n") + "`n"))
           Get-Content SHA256SUMS.txt
-          $nfHash = (Get-FileHash SteamLZXTray-noframework.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $fwHash = (Get-FileHash SteamLZXTray-framework.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($nfHash -ne $fwHash) { throw "noframework and framework exes must be identical, got $nfHash vs $fwHash" }
           Pop-Location
           "zip=$zipName" >> $env:GITHUB_OUTPUT
           "zipnf=$zipNf" >> $env:GITHUB_OUTPUT
-          "zipfw=$zipFw" >> $env:GITHUB_OUTPUT
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -117,13 +106,11 @@ jobs:
             Write-Host "Release $tag already exists; leaving it as-is."
             exit 0
           }
-          $notes = "Steam LZX Tray $v`n`nWindows 10/11 x64, unsigned. Two single-file builds:`n`n- SteamLZXTray.exe — self-contained (the .NET 8 runtime is bundled; nothing else to install). Older builds auto-update to this file.`n- SteamLZXTray-noframework.exe — smaller copy that uses the .NET 8 Desktop Runtime already on the PC (Windows Desktop Runtime x64, from https://dot.net/v8). If the runtime is missing, the .NET host shows its own prompt.`n`nThis is a transition release: SteamLZXTray-framework.exe is also published and is a byte-identical copy of SteamLZXTray-noframework.exe, so existing framework builds can still find their update. Automatic updates stay on the flavor you already have. To switch, run the other exe yourself (same version or newer). An older copy is never installed over a newer one.`n`nRun the exe once: it installs itself to %LOCALAPPDATA%\Programs\SteamLZXTray and starts in the tray.`n`nVerify with SHA256SUMS.txt."
+          $notes = "Steam LZX Tray $v`n`nWindows 10/11 x64, unsigned. Two single-file builds:`n`n- SteamLZXTray.exe — self-contained (the .NET 8 runtime is bundled; nothing else to install). Older builds auto-update to this file.`n- SteamLZXTray-noframework.exe — smaller copy that uses the .NET 8 Desktop Runtime already on the PC (Windows Desktop Runtime x64, from https://dot.net/v8). If the runtime is missing, the .NET host shows its own prompt.`n`nAutomatic updates stay on the flavor you already have. To switch, run the other exe yourself (same version or newer). An older copy is never installed over a newer one.`n`nRun the exe once: it installs itself to %LOCALAPPDATA%\Programs\SteamLZXTray and starts in the tray.`n`nVerify with SHA256SUMS.txt."
           gh release create "$tag" `
             dist-release/SteamLZXTray.exe `
             dist-release/SteamLZXTray-noframework.exe `
-            dist-release/SteamLZXTray-framework.exe `
             dist-release/SHA256SUMS.txt `
             "dist-release/${{ steps.pkg.outputs.zip }}" `
             "dist-release/${{ steps.pkg.outputs.zipnf }}" `
-            "dist-release/${{ steps.pkg.outputs.zipfw }}" `
             --title "Steam LZX Tray $v" --notes "$notes" --verify-tag

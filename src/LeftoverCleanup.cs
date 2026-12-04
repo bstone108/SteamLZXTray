@@ -5,7 +5,10 @@ namespace SteamLZXTray;
 /// (downloads, handoff installer copies, copies staged by a manual launch), installer temp/backup exes beside the installed
 /// exe, and the native-library folders older builds extracted under %TEMP%\.net\SteamLZXTray (about 8 MB per build).
 /// A staged update newer than this version (pending, or waiting for the user) is kept, and nothing in the data folder
-/// other than the updates folder is touched (settings, state, game log, skip list, logs).
+/// other than the updates folder is touched (settings, state, game log, skip list, logs). After a flavor switch (or
+/// whenever the noframework build runs), leftover self-contained unpack folders under %TEMP%\.net\SteamLZXTray are
+/// all removed (noframework needs none). Known leftover runtime files beside the installed exe (DLLs, .deps.json,
+/// .runtimeconfig.json, and similar) are removed for either flavor, so a switch in either direction leaves nothing stale.
 /// </summary>
 internal static class LeftoverCleanup
 {
@@ -46,10 +49,17 @@ internal static class LeftoverCleanup
             foreach (var f in Directory.GetFiles(updatesDir)) Remove(f);
         }
 
-        // 2. Beside the installed exe: the installer's .new temp copy and any old/backup copies (SteamLZXTray*.exe*).
+        // 2. Beside the installed exe: the installer's .new temp copy and any old/backup copies (SteamLZXTray*.exe*),
+        // plus known leftover runtime files/dirs from a previous flavor (never user data; allowlisted patterns only).
         if (Directory.Exists(installDir))
+        {
             foreach (var f in Directory.GetFiles(installDir, "SteamLZXTray*.exe*"))
                 if (!Path.GetFileName(f).Equals("SteamLZXTray.exe", StringComparison.OrdinalIgnoreCase)) Remove(f);
+            foreach (var f in Directory.GetFiles(installDir))
+                if (IsStaleInstallRuntimeFile(f)) Remove(f);
+            foreach (var d in Directory.GetDirectories(installDir))
+                if (IsStaleInstallRuntimeDir(d)) Remove(d);
+        }
 
         // 3. Native-library folders extracted by other builds (the running one is kept; one in use can't be renamed).
         if (Directory.Exists(extractBase))
@@ -62,14 +72,14 @@ internal static class LeftoverCleanup
     /// <summary>
     /// The extraction folder to keep for the running build. The host extracts to &lt;base&gt;\&lt;bundle ID&gt;, so the bundle ID read from
     /// our own exe names it exactly. Failing that, the folder a loaded native library came from. A self-contained build
-    /// then falls back to the newest folder. A noframework build usually has no unpack folder, so it does not use
-    /// that fallback (which would otherwise keep a leftover folder from a previous self-contained install).
+    /// then falls back to the newest folder. A noframework build needs no unpack folder, so it keeps none (including
+    /// leftovers from a previous self-contained install), even if a bundle ID is present in the exe.
     /// </summary>
     public static string? KeepExtractDir(string extractBase, string? bundleId, string? loadedDir, AppFlavor flavor = AppFlavor.SelfContained)
     {
+        if (flavor == AppFlavor.Framework) return null;
         if (!string.IsNullOrEmpty(bundleId)) return Path.Combine(extractBase, bundleId);
         if (loadedDir != null) return loadedDir;
-        if (flavor == AppFlavor.Framework) return null;
         try
         {
             var dir = new DirectoryInfo(extractBase);
@@ -148,6 +158,34 @@ internal static class LeftoverCleanup
         }
         catch { }
         return null;
+    }
+
+    /// <summary>
+    /// Known leftover runtime files beside the installed single-file exe (either flavor). Conservative allowlist only:
+    /// DLLs, PDBs, .NET deps/runtimeconfig JSON, and createdump.exe. Never the installed exe, user data, or unknown files.
+    /// </summary>
+    public static bool IsStaleInstallRuntimeFile(string path)
+    {
+        string name = Path.GetFileName(path);
+        if (string.IsNullOrEmpty(name) || name.Equals("SteamLZXTray.exe", StringComparison.OrdinalIgnoreCase)) return false;
+        if (name.Equals("createdump.exe", StringComparison.OrdinalIgnoreCase)) return true;
+        if (name.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase)) return true;
+        if (name.EndsWith(".runtimeconfig.dev.json", StringComparison.OrdinalIgnoreCase)) return true;
+        if (name.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase)) return true;
+        string ext = Path.GetExtension(name);
+        return ext.Equals(".dll", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".pdb", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Known leftover runtime directories beside the installed exe (top-level names only).</summary>
+    public static bool IsStaleInstallRuntimeDir(string path)
+    {
+        string trimmed = path.TrimEnd('\\', '/');
+        int sep = Math.Max(trimmed.LastIndexOf('\\'), trimmed.LastIndexOf('/'));
+        string name = sep >= 0 ? trimmed[(sep + 1)..] : trimmed;
+        return name.Equals("runtimes", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("refs", StringComparison.OrdinalIgnoreCase)
+            || name.Equals(".net", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

@@ -9,7 +9,7 @@ namespace SteamLZXTray;
 
 /// <summary>
 /// Background auto-update from GitHub Releases (latest, non-draft, non-prerelease).
-/// Downloads this build's flavor of the exe (SteamLZXTray.exe or SteamLZXTray-noframework.exe, falling back to the older SteamLZXTray-framework.exe name) plus SHA256SUMS.txt, verifies and stages them, then runs an <see cref="UpdateHandoff"/>:
+/// Downloads this build's flavor of the exe (SteamLZXTray.exe or SteamLZXTray-noframework.exe) plus SHA256SUMS.txt, verifies and stages them, then runs an <see cref="UpdateHandoff"/>:
 /// wait for the window to close, pause after the current file, and only then launch the staged exe with --update
 /// (installer mode), which stops this already-paused instance, replaces the exe and relaunches.
 /// A handoff that was started but never finished (killed, reboot) is resumed at the next start before any work runs.

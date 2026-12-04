@@ -59,6 +59,7 @@ var tests = new (string Name, Action Body)[]
     ("Cleanup after an update: old/current update folders, installer leftovers and old extraction folders go; newer staged, data and current stay", LeftoverCleanupRules),
     ("Cleanup keeps the running build's extraction folder: bundle ID read from the exe, else loaded folder, else newest", ExtractFolderToKeep),
     ("Cleanup of a framework-dependent build: no newest-folder fallback, leftover unpack folders are removed", ExtractFolderFrameworkDependent),
+    ("Flavor switch: noframework removes all unpack folders and known leftover runtime files in the install dir; self-contained keeps only its unpack folder; user data is never touched", FlavorSwitchRuntimeCleanup),
 };
 
 int failed = 0;
@@ -1209,7 +1210,8 @@ static void ReleaseAssetNameFallbackAndFlavorAlias()
         "a release that only has the old name still hashes under that name");
     Check(Flavors.HashOf(onlyNew, "SteamLZXTray-framework.exe") == null && Flavors.HashOf(onlyNew, "SteamLZXTray-noframework.exe") == newHash,
         "a final release that only has the new name has no old-name hash");
-    Check(Flavors.AcceptLegacyFrameworkAsset, "this transition build enables the old-name fallback");
+    Check(!Flavors.AcceptLegacyFrameworkAsset, "this final build does not fall back to the old asset name");
+    Check(Flavors.ReleaseExeNames(AppFlavor.Framework).SequenceEqual(new[] { "SteamLZXTray-noframework.exe" }), "default lookup is only the new name");
 
     Check(Flavors.Format(AppFlavor.Framework) == "noframework", "this build writes the noframework stamp");
     Check(Flavors.Parse("framework") == AppFlavor.Framework
@@ -1249,17 +1251,108 @@ static void ExtractFolderFrameworkDependent()
         }
 
         Check(LeftoverCleanup.KeepExtractDir(extract, null, null, AppFlavor.Framework) == null,
-            "framework-dependent, unidentified: do not fall back to the newest leftover folder");
+            "noframework, unidentified: do not fall back to the newest leftover folder");
         Check(LeftoverCleanup.KeepExtractDir(extract, null, null, AppFlavor.SelfContained) == Path.Combine(extract, "oldScB"),
             "self-contained still falls back to newest when the folder can't be identified");
-        // A framework-dependent exe that still has a bundle ID keeps that folder if it exists, and not the leftovers.
-        Check(LeftoverCleanup.KeepExtractDir(extract, "fwBundle", null, AppFlavor.Framework) == Path.Combine(extract, "fwBundle"),
-            "framework-dependent with a bundle ID names its folder (even if it does not exist yet)");
+        Check(LeftoverCleanup.KeepExtractDir(extract, "fwBundle", Path.Combine(extract, "oldScB"), AppFlavor.Framework) == null,
+            "noframework keeps no unpack folder, even when a bundle ID or loaded path is present");
 
         LeftoverCleanup.Run(Path.Combine(root, "Programs"), Path.Combine(root, "updates"), extract, new Version(2026, 12, 3, 1),
             LeftoverCleanup.KeepExtractDir(extract, null, null, AppFlavor.Framework));
         var left = Directory.Exists(extract) ? Directory.GetDirectories(extract) : Array.Empty<string>();
         Check(left.Length == 0, "all leftover unpack folders removed: " + string.Join(", ", left.Select(Path.GetFileName)));
+    }
+    finally { try { Directory.Delete(root, true); } catch { } }
+}
+
+static void FlavorSwitchRuntimeCleanup()
+{
+    Check(LeftoverCleanup.IsStaleInstallRuntimeFile("hostpolicy.dll")
+          && LeftoverCleanup.IsStaleInstallRuntimeFile(@"C:\inst\SteamLZXTray.dll")
+          && LeftoverCleanup.IsStaleInstallRuntimeFile("SteamLZXTray.runtimeconfig.json")
+          && LeftoverCleanup.IsStaleInstallRuntimeFile("SteamLZXTray.runtimeconfig.dev.json")
+          && LeftoverCleanup.IsStaleInstallRuntimeFile("SteamLZXTray.deps.json")
+          && LeftoverCleanup.IsStaleInstallRuntimeFile("SteamLZXTray.pdb")
+          && LeftoverCleanup.IsStaleInstallRuntimeFile("createdump.exe"),
+        "known leftover runtime file patterns");
+    Check(!LeftoverCleanup.IsStaleInstallRuntimeFile("SteamLZXTray.exe")
+          && !LeftoverCleanup.IsStaleInstallRuntimeFile("settings.json")
+          && !LeftoverCleanup.IsStaleInstallRuntimeFile("state.json")
+          && !LeftoverCleanup.IsStaleInstallRuntimeFile("gamelog.json")
+          && !LeftoverCleanup.IsStaleInstallRuntimeFile("skiplist")
+          && !LeftoverCleanup.IsStaleInstallRuntimeFile("data-version.txt")
+          && !LeftoverCleanup.IsStaleInstallRuntimeFile("SteamLZXTray.log")
+          && !LeftoverCleanup.IsStaleInstallRuntimeFile("notes.txt")
+          && !LeftoverCleanup.IsStaleInstallRuntimeFile("README.md")
+          && !LeftoverCleanup.IsStaleInstallRuntimeFile("LICENSE"),
+        "the installed exe, user data and unknown files are not runtime leftovers");
+    Check(LeftoverCleanup.IsStaleInstallRuntimeDir("runtimes")
+          && LeftoverCleanup.IsStaleInstallRuntimeDir(@"C:\inst\refs")
+          && LeftoverCleanup.IsStaleInstallRuntimeDir(".net")
+          && !LeftoverCleanup.IsStaleInstallRuntimeDir("logs")
+          && !LeftoverCleanup.IsStaleInstallRuntimeDir("updates"),
+        "only known runtime directory names in the install dir");
+
+    string root = Path.Combine(Path.GetTempPath(), "lzxflavorclean-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        string install = Path.Combine(root, "Programs", "SteamLZXTray");
+        string data = Path.Combine(root, "SteamLZXTray");
+        string updates = Path.Combine(data, "updates");
+        string extract = Path.Combine(root, "Temp", ".net", "SteamLZXTray");
+        void Make(string path, int bytes = 10) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllBytes(path, new byte[bytes]); }
+
+        Make(Path.Combine(install, "SteamLZXTray.exe"), 100);
+        Make(Path.Combine(install, "SteamLZXTray.dll"), 40);
+        Make(Path.Combine(install, "hostpolicy.dll"), 40);
+        Make(Path.Combine(install, "hostfxr.dll"), 40);
+        Make(Path.Combine(install, "SteamLZXTray.runtimeconfig.json"), 20);
+        Make(Path.Combine(install, "SteamLZXTray.deps.json"), 20);
+        Make(Path.Combine(install, "SteamLZXTray.pdb"), 20);
+        Make(Path.Combine(install, "createdump.exe"), 20);
+        Make(Path.Combine(install, "runtimes", "win-x64", "native", "sni.dll"), 30);
+        Make(Path.Combine(install, "notes.txt"), 8);
+        Make(Path.Combine(install, "settings.json"), 8); // if a file landed here it is not a known runtime pattern
+        foreach (var keep in new[] { "settings.json", "state.json", "gamelog.json", "skiplist", "data-version.txt", Path.Combine("logs", "SteamLZXTray.log") })
+            Make(Path.Combine(data, keep));
+        Make(Path.Combine(extract, "oldScA", "lib.dll"), 100);
+        Make(Path.Combine(extract, "oldScB", "lib.dll"), 100);
+
+        // Self-contained -> noframework (or already running as noframework): no unpack folder is kept.
+        var toNf = LeftoverCleanup.Run(install, updates, extract, new Version(2026, 12, 3, 6),
+            LeftoverCleanup.KeepExtractDir(extract, "oldScB", Path.Combine(extract, "oldScA"), AppFlavor.Framework));
+        string[] gone = {
+            Path.Combine(install, "SteamLZXTray.dll"), Path.Combine(install, "hostpolicy.dll"), Path.Combine(install, "hostfxr.dll"),
+            Path.Combine(install, "SteamLZXTray.runtimeconfig.json"), Path.Combine(install, "SteamLZXTray.deps.json"),
+            Path.Combine(install, "SteamLZXTray.pdb"), Path.Combine(install, "createdump.exe"), Path.Combine(install, "runtimes"),
+            Path.Combine(extract, "oldScA"), Path.Combine(extract, "oldScB"),
+        };
+        foreach (var g in gone) Check(!File.Exists(g) && !Directory.Exists(g), "noframework should remove: " + g);
+        string[] kept = {
+            Path.Combine(install, "SteamLZXTray.exe"), Path.Combine(install, "notes.txt"), Path.Combine(install, "settings.json"),
+            Path.Combine(data, "settings.json"), Path.Combine(data, "state.json"), Path.Combine(data, "gamelog.json"),
+            Path.Combine(data, "skiplist"), Path.Combine(data, "data-version.txt"), Path.Combine(data, "logs", "SteamLZXTray.log"),
+        };
+        foreach (var k in kept) Check(File.Exists(k), "noframework must keep: " + k);
+        Check(toNf.InUse == 0 && toNf.Removed.Count == gone.Length, $"noframework cleanup result: {toNf.Removed.Count} removed, {toNf.InUse} in use");
+
+        // Noframework -> self-contained: leftover runtime files next to the exe still go; the running unpack folder stays.
+        Make(Path.Combine(install, "SteamLZXTray.dll"), 40);
+        Make(Path.Combine(install, "SteamLZXTray.runtimeconfig.json"), 20);
+        Make(Path.Combine(install, "SteamLZXTray.deps.json"), 20);
+        Make(Path.Combine(extract, "oldNf", "lib.dll"), 80);
+        Make(Path.Combine(extract, "currentSc", "lib.dll"), 80);
+        var toSc = LeftoverCleanup.Run(install, updates, extract, new Version(2026, 12, 3, 6),
+            LeftoverCleanup.KeepExtractDir(extract, "currentSc", null, AppFlavor.SelfContained));
+        foreach (var g in new[] {
+            Path.Combine(install, "SteamLZXTray.dll"), Path.Combine(install, "SteamLZXTray.runtimeconfig.json"),
+            Path.Combine(install, "SteamLZXTray.deps.json"), Path.Combine(extract, "oldNf") })
+            Check(!File.Exists(g) && !Directory.Exists(g), "self-contained should remove stale: " + g);
+        Check(File.Exists(Path.Combine(install, "SteamLZXTray.exe")) && File.Exists(Path.Combine(extract, "currentSc", "lib.dll")),
+            "self-contained keeps the exe and its own unpack folder");
+        Check(File.Exists(Path.Combine(data, "settings.json")) && File.Exists(Path.Combine(data, "state.json")),
+            "user data stays untouched after a switch to self-contained");
+        Check(toSc.InUse == 0, "no files in use");
     }
     finally { try { Directory.Delete(root, true); } catch { } }
 }
