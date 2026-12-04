@@ -76,6 +76,7 @@ Your data stays in `%LOCALAPPDATA%\SteamLZXTray\` and is kept when the app updat
 ## Things to know
 
 - Steam updates and **Verify integrity of game files** write files back uncompressed. With **Watch for Steam updates** on (the default), or on the next scheduled pass, they are compressed again.
+- Soundtracks, Workshop items and Source mods are compressed with the game they belong to. Games that share one folder are compressed once, and ticking any of them on the Exclusion list ticks the rest and unpacks that folder once. Download folders and the shader cache are left alone.
 - Some anti-cheat games may object to compressed program files. Tick those games on the Exclusion list. They are skipped and unpacked. You do not have to verify them in Steam.
 - DirectStorage games are not detected or left out. Compression still works, but the game uses more CPU when it loads.
 - A very large file is compressed in one step. The app only checks whether the PC is idle between files, not in the middle of a file.

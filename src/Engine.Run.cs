@@ -217,23 +217,23 @@ internal sealed partial class Engine
         var units = LibraryDiscovery.BuildUnits(libs);
         LibraryDiscovery.ApplyExclusionCounts(libs, units, settings);
         PruneExclusions(libs, settings);
+        AlignSharedExclusions(libs, settings);
         PruneSavings(libs, units, settings);
-        _monitor.SetGameRoots(libs.Select(l => l.WalkRoot));
+        _monitor.SetGameRoots(libs.SelectMany(LibraryDiscovery.MonitorRoots));
         foreach (var l in libs.Where(l => l.Supported)) _monitor.WatchDrive(l.VolumeRoot);
         lock (_lock)
         {
-            foreach (var lib in libs)
-                lib.CompletedCount = units.Count(u => u.Library == lib && !LibraryDiscovery.IsUnitExcluded(settings, u) && IsCompletedForDisplay(u));
+            AssignLibraryCounts(libs, units, settings);
             _libraries = libs;
         }
         LibrariesChanged?.Invoke();
 
         RunKind kind = _state.ActiveRun;
-        units = units.Where(u => u.Acf == null || u.Acf.StateFlags == SteamGameState.FullyInstalled).ToList(); // only fully installed games
+        units = units.Where(u => u.Apps.Count == 0 || u.Apps.Any(a => SteamGameState.IsFullyInstalled(a.StateFlags))).ToList();
         if (kind == RunKind.Triggered)
         {
             var set = new HashSet<string>(_state.TriggeredUnitKeys, StringComparer.OrdinalIgnoreCase);
-            units = units.Where(u => set.Contains(u.Key)).ToList();
+            units = units.Where(u => set.Contains(u.Key) || u.AppKeys.Any(set.Contains)).ToList();
         }
 
         int start = 0;
@@ -299,7 +299,7 @@ internal sealed partial class Engine
             if (LibraryDiscovery.IsUnitExcluded(Settings, u))
             {
                 // Walked only to apply the excluded-file guard; never record as compression-complete.
-                if (!_state.IsDecompressPending(u.Key)) SetGameSavings(u.Key, null);
+                if (!GroupDecompressPending(u)) ClearGroupSavings(u);
                 continue;
             }
             // Re-measure the whole game from the real sizes, so a Steam update that replaced compressed files,
@@ -382,64 +382,121 @@ internal sealed partial class Engine
 
     // ------------------------------------------------------------------ completion tracking
 
-    private bool IsUnitLogged(WorkUnit u)
+    /// <summary>Caller holds _lock. One unit is one game, including a folder shared by several app ids.</summary>
+    private void AssignLibraryCounts(List<LibraryInfo> libs, List<WorkUnit> units, AppSettings settings)
     {
-        if (u.Acf != null)
-            return _gameLog.Steam.TryGetValue(u.Key, out var e) && e.BuildId == u.Acf.BuildId;
-        return _gameLog.Folders.ContainsKey(u.Key);
+        foreach (var lib in libs)
+        {
+            var counts = InstallStats.Counts(units.Where(u => u.Library == lib).Select(u =>
+                new InstallStats.UnitCount(LibraryDiscovery.IsUnitExcluded(settings, u), IsCompletedForDisplay(u))));
+            lib.ExcludedCount = counts.Excluded;
+            lib.UnitCount = counts.Total;
+            lib.CompletedCount = counts.Done;
+        }
+    }
+
+    private bool GroupDecompressPending(WorkUnit u)
+    {
+        var keys = u.AppKeys.Count > 0 ? u.AppKeys : new List<string> { u.Key };
+        lock (_lock) return keys.Any(k => _state.IsDecompressPending(k));
+    }
+
+    private void ClearGroupSavings(WorkUnit u)
+    {
+        var keys = u.AppKeys.Count > 0 ? u.AppKeys : new List<string> { u.Key };
+        foreach (var k in keys)
+            if (!_state.IsDecompressPending(k)) SetGameSavings(k, null);
     }
 
     /// <summary>
-    /// Units that should show as done in the UI. During a legacy reset pass this is only games
-    /// finished after the reset (the game log is still kept for history).
+    /// Units that should show as done in the UI. A shared folder is one unit: every app id in it must be logged.
+    /// During a legacy reset pass this is only games finished after the reset.
     /// Caller holds _lock.
     /// </summary>
     private bool IsCompletedForDisplay(WorkUnit u)
     {
-        DateTime completed;
-        if (u.Acf != null)
+        if (u.Apps.Count > 0)
         {
-            if (!_gameLog.Steam.TryGetValue(u.Key, out var e) || e.BuildId != u.Acf.BuildId) return false;
-            completed = e.CompletedUtc;
+            foreach (var pair in AppPairs(u))
+            {
+                if (!SteamGameState.IsFullyInstalled(pair.App.StateFlags)) continue;
+                if (!_gameLog.Steam.TryGetValue(pair.Key, out var e) || e.BuildId != pair.App.BuildId) return false;
+                if (!RunState.CountsForDisplay(_state.IgnoreGameLogForPass || _state.FullScanActive, _state.RunStartedUtc, e.CompletedUtc))
+                    return false;
+            }
+            return u.Apps.Any(a => SteamGameState.IsFullyInstalled(a.StateFlags));
         }
-        else
-        {
-            if (!_gameLog.Folders.TryGetValue(u.Key, out var e)) return false;
-            completed = e.CompletedUtc;
-        }
-        return RunState.CountsForDisplay(_state.IgnoreGameLogForPass || _state.FullScanActive, _state.RunStartedUtc, completed);
+        if (!_gameLog.Folders.TryGetValue(u.Key, out var folder)) return false;
+        return RunState.CountsForDisplay(_state.IgnoreGameLogForPass || _state.FullScanActive, _state.RunStartedUtc, folder.CompletedUtc);
     }
 
     private bool IsUnitCompleteVerified(WorkUnit u)
     {
-        if (u.Acf != null)
+        if (u.Apps.Count > 0)
         {
-            if (u.Acf.StateFlags != SteamGameState.FullyInstalled) return true; // not fully installed / updating -> skip entirely
-            lock (_lock) return IsUnitLogged(u);
+            if (u.Apps.All(a => !SteamGameState.IsFullyInstalled(a.StateFlags))) return true; // nothing ready to compress
+            lock (_lock)
+            {
+                foreach (var pair in AppPairs(u))
+                {
+                    if (!SteamGameState.IsFullyInstalled(pair.App.StateFlags)) continue;
+                    if (!_gameLog.Steam.TryGetValue(pair.Key, out var e) || e.BuildId != pair.App.BuildId) return false;
+                    string fp = InstallLayout.ReadWorkshopFingerprint(pair.App.ManifestPath, pair.App.AppId);
+                    if (SteamGameState.IsWorkshopBusy(fp)) continue; // install is done; the watcher queues when the download finishes
+                    if (!_state.HasLastKnownSteamState || !_state.LastKnownSteamState.TryGetValue(pair.Key, out var known))
+                    {
+                        if (fp.Length > 0) return false;
+                        continue;
+                    }
+                    if ((known.Workshop ?? "") != fp) return false;
+                }
+            }
+            return true;
         }
-        FolderLogEntry? e;
-        lock (_lock) _gameLog.Folders.TryGetValue(u.Key, out e);
-        if (e == null) return false;
+        FolderLogEntry? folder;
+        lock (_lock) _gameLog.Folders.TryGetValue(u.Key, out folder);
+        if (folder == null) return false;
         var (mt, count) = Signature(u);
-        return mt == e.LatestMtimeTicks && count == e.FileCount;
+        return mt == folder.LatestMtimeTicks && count == folder.FileCount;
+    }
+
+    private readonly record struct AppPair(AcfInfo App, string Key);
+
+    private static IEnumerable<AppPair> AppPairs(WorkUnit u)
+    {
+        int n = Math.Min(u.Apps.Count, u.AppKeys.Count);
+        for (int i = 0; i < n; i++) yield return new AppPair(u.Apps[i], u.AppKeys[i]);
     }
 
     private void MarkUnitComplete(WorkUnit u)
     {
-        if (u.Acf != null)
+        if (u.Apps.Count > 0)
         {
-            var now = AcfInfo.Read(u.Acf.ManifestPath);
-            if (now == null || now.StateFlags != SteamGameState.FullyInstalled || now.BuildId != u.Acf.BuildId)
+            var ready = new List<(AcfInfo Now, string Key, string Fingerprint)>();
+            foreach (var pair in AppPairs(u))
             {
-                Log.Write($"{u.DisplayName}: manifest changed during walk; not marking complete.");
-                return;
+                var now = AcfInfo.Read(pair.App.ManifestPath);
+                if (now == null || !SteamGameState.IsFullyInstalled(now.StateFlags) || now.BuildId != pair.App.BuildId)
+                {
+                    Log.Write($"{pair.App.Name}: manifest changed during walk; not marking complete.");
+                    continue;
+                }
+                string fp = InstallLayout.ReadWorkshopFingerprint(now.ManifestPath, now.AppId);
+                if (SteamGameState.IsWorkshopBusy(fp))
+                    Log.Write($"{pair.App.Name}: workshop still downloading; the install is marked done and the workshop is queued when Steam finishes.");
+                ready.Add((now, pair.Key, fp));
             }
             lock (_lock)
             {
-                if (!IsCompletedForDisplay(u)) BumpCompleted(u);
-                _gameLog.Steam[u.Key] = new GameLogEntry { Name = u.DisplayName, BuildId = now.BuildId, Library = u.Library.Path, CompletedUtc = DateTime.UtcNow };
-                _gameLog.Save();
-                RecordProcessedSteamState(u.Key, SteamGameState.FromAcf(now));
+                bool was = IsCompletedForDisplay(u);
+                foreach (var (now, key, fp) in ready)
+                {
+                    string name = string.IsNullOrEmpty(now.Name) ? now.InstallDir : now.Name;
+                    _gameLog.Steam[key] = new GameLogEntry { Name = name, BuildId = now.BuildId, Library = u.Library.Path, CompletedUtc = DateTime.UtcNow };
+                    RecordProcessedSteamState(key, SteamGameState.FromAcf(now, fp));
+                }
+                if (ready.Count > 0) _gameLog.Save();
+                if (!was && IsCompletedForDisplay(u)) BumpCompleted(u);
             }
         }
         else
@@ -452,7 +509,8 @@ internal sealed partial class Engine
                 _gameLog.Save();
             }
         }
-        Log.Write($"{u.DisplayName}: complete.");
+        string shared = u.Apps.Count > 1 ? $" ({u.Apps.Count} apps, one folder)" : "";
+        Log.Write($"{u.DisplayName}: complete{shared}.");
         LibrariesChanged?.Invoke(); // live refresh of the per-library and total counts
     }
 

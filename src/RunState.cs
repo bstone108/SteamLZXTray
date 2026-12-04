@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace SteamLZXTray;
 
 internal enum RunKind { None, Scheduled, Manual, Triggered }
@@ -215,27 +217,69 @@ internal sealed class PendingGameListItem
 /// <summary>Install-state fingerprint of one Steam game (buildid, LastUpdated, SizeOnDisk, StateFlags), stored in state.json.</summary>
 internal sealed class SteamGameState
 {
-    /// <summary>ACF StateFlags value for a fully installed, not-updating game.</summary>
+    /// <summary>Steam EAppState.FullyInstalled. Other bits may be set at the same time.</summary>
     public const int FullyInstalled = 4;
+    /// <summary>Update is available; the files already on disk are a finished install.</summary>
+    public const int UpdateRequired = 2;
+    /// <summary>Steam EAppState.SharedOnly. Half-Life 2 episodes use 4+64 because they share the Half-Life 2 depots. Not "app running" (that bit is 8192).</summary>
+    public const int SharedOnly = 64;
+    public const int FilesMissing = 32;
+    public const int FilesCorrupt = 128;
+    public const int UpdateRunning = 256;
+    public const int UpdatePaused = 512;
+    public const int UpdateStarted = 1024;
+    public const int Uninstalling = 2048;
+    public const int BackupRunning = 4096;
+    /// <summary>Steam EAppState.AppRunning. The install is in place; the game is open.</summary>
+    public const int AppRunning = 8192;
+    public const int Reconfiguring = 65536;
+    public const int Validating = 131072;
+    public const int AddingFiles = 262144;
+    public const int Preallocating = 524288;
+    public const int Downloading = 1048576;
+    public const int Staging = 2097152;
+    public const int Committing = 4194304;
+    public const int UpdateStopping = 8388608;
+    public const int Uninstalled = 1;
+
+    /// <summary>Bits that mean the install is incomplete or Steam is writing it. FullyInstalled alone is not enough while any of these are set.</summary>
+    public const int NotReady =
+        Uninstalled | FilesMissing | FilesCorrupt | UpdateRunning | UpdatePaused | UpdateStarted
+        | Uninstalling | BackupRunning | Reconfiguring | Validating | AddingFiles | Preallocating
+        | Downloading | Staging | Committing | UpdateStopping;
+
+    /// <summary>Workshop manifest token while Steam is still downloading workshop items. Not a fingerprint.</summary>
+    public const string WorkshopBusy = "busy";
 
     public string Name { get; set; } = "";
     public string BuildId { get; set; } = "";
     public string LastUpdated { get; set; } = "";
     public string SizeOnDisk { get; set; } = "";
     public int StateFlags { get; set; }
+    /// <summary>Workshop manifest fingerprint. Omitted when there is no workshop, so older state files stay the same.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Workshop { get; set; }
 
-    public static SteamGameState FromAcf(AcfInfo a) => new()
+    /// <summary>FullyInstalled is set, and Steam is not updating, validating, or missing files. SharedOnly and AppRunning still count.</summary>
+    public static bool IsFullyInstalled(int stateFlags) =>
+        (stateFlags & FullyInstalled) != 0 && (stateFlags & NotReady) == 0;
+
+    public static bool IsWorkshopBusy(string? workshop) => workshop == WorkshopBusy;
+
+    public static SteamGameState FromAcf(AcfInfo a, string? workshop = null) => new()
     {
         Name = a.Name,
         BuildId = a.BuildId,
         LastUpdated = a.LastUpdated,
         SizeOnDisk = a.SizeOnDisk,
         StateFlags = a.StateFlags,
+        Workshop = string.IsNullOrEmpty(workshop) ? null : workshop,
     };
 
     public bool SameAs(SteamGameState other) =>
         BuildId == other.BuildId
         && LastUpdated == other.LastUpdated
         && SizeOnDisk == other.SizeOnDisk
-        && StateFlags == other.StateFlags;
+        && StateFlags == other.StateFlags
+        && (Workshop ?? "") == (other.Workshop ?? "");
 }

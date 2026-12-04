@@ -22,12 +22,11 @@ internal sealed partial class Engine
             var units = LibraryDiscovery.BuildUnits(libs);
             LibraryDiscovery.ApplyExclusionCounts(libs, units, s);
             PruneExclusions(libs, s);
-            lock (_lock)
-                foreach (var lib in libs)
-                    lib.CompletedCount = units.Count(u => u.Library == lib && !LibraryDiscovery.IsUnitExcluded(s, u) && IsCompletedForDisplay(u));
+            AlignSharedExclusions(libs, s);
+            lock (_lock) AssignLibraryCounts(libs, units, s);
             foreach (var lib in libs)
                 Log.Write($"Library [{lib.Kind}] {lib.Path}: {lib.Status}" + (lib.Supported ? $" ({lib.UnitCount} units, {lib.CompletedCount} done)" : ""));
-            _monitor.SetGameRoots(libs.Select(l => l.WalkRoot));
+            _monitor.SetGameRoots(libs.SelectMany(LibraryDiscovery.MonitorRoots));
             foreach (var l in libs.Where(l => l.Supported)) _monitor.WatchDrive(l.VolumeRoot);
             lock (_lock) _libraries = libs;
             SetupWatchers(libs, s.WatchSteamUpdates);
@@ -46,25 +45,32 @@ internal sealed partial class Engine
             if (!enabled) return;
             foreach (var lib in libs.Where(l => l.Kind == LibraryKind.Steam && l.Supported && Directory.Exists(l.SteamAppsDir)))
             {
-                try
-                {
-                    var w = new FileSystemWatcher(lib.SteamAppsDir, "appmanifest_*.acf")
-                    {
-                        NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
-                        IncludeSubdirectories = false,
-                        InternalBufferSize = 64 * 1024,
-                    };
-                    w.Changed += (_, e) => OnManifest(e.FullPath);
-                    w.Created += (_, e) => OnManifest(e.FullPath);
-                    w.Renamed += (_, e) => OnManifest(e.FullPath);
-                    w.Error += (_, e) => OnWatcherError(e.GetException());
-                    w.EnableRaisingEvents = true;
-                    _watchers.Add(w);
-                }
-                catch (Exception ex) { Log.Write($"Cannot watch {lib.SteamAppsDir}: {ex.Message}"); }
+                WatchAcfDir(lib.SteamAppsDir, "appmanifest_*.acf");
+                string workshop = Path.Combine(lib.SteamAppsDir, "workshop");
+                if (Directory.Exists(workshop)) WatchAcfDir(workshop, "appworkshop_*.acf");
             }
             Log.Write($"Watching {_watchers.Count} steamapps folder(s) for Steam updates.");
         }
+    }
+
+    private void WatchAcfDir(string dir, string filter)
+    {
+        try
+        {
+            var w = new FileSystemWatcher(dir, filter)
+            {
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+                IncludeSubdirectories = false,
+                InternalBufferSize = 64 * 1024,
+            };
+            w.Changed += (_, e) => OnManifest(e.FullPath);
+            w.Created += (_, e) => OnManifest(e.FullPath);
+            w.Renamed += (_, e) => OnManifest(e.FullPath);
+            w.Error += (_, e) => OnWatcherError(e.GetException());
+            w.EnableRaisingEvents = true;
+            _watchers.Add(w);
+        }
+        catch (Exception ex) { Log.Write($"Cannot watch {dir}: {ex.Message}"); }
     }
 
     private void DisposeWatchers()
@@ -105,9 +111,17 @@ internal sealed partial class Engine
         {
             foreach (var path in paths)
             {
-                var acf = AcfInfo.Read(path);
+                string manifest = path;
+                if (InstallLayout.AppIdFromWorkshopFile(path) is string workshopApp)
+                {
+                    string? workshopDir = Path.GetDirectoryName(path);
+                    string? steamApps = workshopDir == null ? null : Path.GetDirectoryName(workshopDir);
+                    if (steamApps == null) continue;
+                    manifest = Path.Combine(steamApps, "appmanifest_" + workshopApp + ".acf");
+                }
+                var acf = AcfInfo.Read(manifest);
                 if (acf == null) continue;
-                string libPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path)!, "..")).TrimEnd('\\');
+                string libPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(manifest)!, "..")).TrimEnd('\\');
                 string key = LibraryDiscovery.SteamKey(libPath, acf.AppId);
                 if (TryQueueWatcherHit(key, acf))
                 {
@@ -122,7 +136,13 @@ internal sealed partial class Engine
     /// <summary>Queues the game if it is fully installed and changed. Does not write the cached ACF baseline.</summary>
     private bool TryQueueWatcherHit(string key, AcfInfo acf)
     {
-        var now = SteamGameState.FromAcf(acf);
+        string workshop = InstallLayout.ReadWorkshopFingerprint(acf.ManifestPath, acf.AppId);
+        var now = SteamGameState.FromAcf(acf, workshop);
+        var apps = LibraryDiscovery.AllApps(_libraries);
+        string queueKey = apps.Count == 0 ? key : InstallLayout.CanonicalKey(apps, key);
+        bool excluded = apps.Count == 0
+            ? _settings.IsGameExcluded(key)
+            : InstallLayout.GroupKeys(apps, key).Any(k => _settings.IsGameExcluded(k));
         lock (_lock)
         {
             bool seeded = _state.HasLastKnownSteamState;
@@ -133,10 +153,11 @@ internal sealed partial class Engine
                 knownSame,
                 seeded,
                 logMatches,
-                _settings.IsGameExcluded(key),
-                _state.PendingTriggerKeys.Contains(key, StringComparer.OrdinalIgnoreCase));
+                excluded,
+                _state.PendingTriggerKeys.Contains(queueKey, StringComparer.OrdinalIgnoreCase),
+                workshop);
             if (!queue) return false;
-            _state.PendingTriggerKeys.Add(key);
+            _state.PendingTriggerKeys.Add(queueKey);
             _state.Save();
             return true;
         }
@@ -149,7 +170,7 @@ internal sealed partial class Engine
     {
         var snapshot = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, acf) in LibraryDiscovery.ReadSupportedSteamAcfs(LibraryDiscovery.Discover(settings)))
-            snapshot[key] = SteamGameState.FromAcf(acf);
+            snapshot[key] = SteamGameState.FromAcf(acf, InstallLayout.ReadWorkshopFingerprint(acf.ManifestPath, acf.AppId));
         return snapshot;
     }
 
@@ -157,7 +178,7 @@ internal sealed partial class Engine
     /// After a finished pass, full scan of every ACF (a backup; live watching stays on during the pass).
     /// Compares against the pass-start snapshot and last known state, and queues any fully
     /// installed game that changed or is new. Queuing does not write the cached ACF baseline.
-    /// Still-updating games (StateFlags != 4) are left for the live watcher to pick up when they finish.
+    /// Games that are not ready (update running, files missing, and the other busy bits) are left for the live watcher.
     /// </summary>
     private void ScanAfterPass()
     {
@@ -264,8 +285,16 @@ internal sealed partial class Engine
         List<string> already;
         lock (_lock) already = _state.PendingTriggerKeys.ToList();
         var found = SteamUpdateQueue.DetectChanges(current, passSnapshot, lastKnown, Settings.IsGameExcluded, already);
-        var queued = new List<string>();
+        var apps = LibraryDiscovery.AllApps(_libraries.Count > 0 ? _libraries : LibraryDiscovery.Discover(Settings));
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var collapsed = new List<SteamUpdateQueue.Detection>();
         foreach (var hit in found)
+        {
+            string key = apps.Count == 0 ? hit.Key : InstallLayout.CanonicalKey(apps, hit.Key);
+            if (seen.Add(key)) collapsed.Add(hit with { Key = key });
+        }
+        var queued = new List<string>();
+        foreach (var hit in collapsed)
         {
             lock (_lock)
             {

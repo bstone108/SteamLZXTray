@@ -1,7 +1,7 @@
 namespace SteamLZXTray;
 
 /// <summary>What a migration asks the engine to do to files other than state.json.</summary>
-internal readonly record struct MigrationEffects(bool Applied, bool ResetGameLog, bool ResetSkipList);
+internal readonly record struct MigrationEffects(bool Applied, bool ResetGameLog, bool ResetSkipList, bool CatchUp);
 
 /// <summary>
 /// The version-gated data migration registry (<see cref="RunState.DataBaseline"/> is the version a file was last written at).
@@ -14,14 +14,16 @@ internal readonly record struct MigrationEffects(bool Applied, bool ResetGameLog
 internal static class StateMigrations
 {
     /// <summary>Current data baseline. Bump it only together with a new, justified step in <see cref="Apply"/>.</summary>
-    public const int Current = 1;
+    public const int Current = 2;
 
-    /// <summary>Runs every step the file has not had yet. Returns what else (game log, skip list) the engine must reset.</summary>
+    /// <summary>Runs every step the file has not had yet. Returns what else (game log, skip list, catch-up) the engine must do.</summary>
     public static MigrationEffects Apply(RunState s, IEnumerable<string> checkedKeys)
     {
         if (s.DataBaseline >= Current) return default;
         MigrationEffects effects = default;
         if (s.DataBaseline < 1) effects = Baseline1(s, checkedKeys);
+        // Only installs that already survived baseline 1. A pre-baseline file is about to full-scan, which walks the new content itself.
+        else if (s.DataBaseline < 2) effects = effects with { CatchUp = true };
         s.DataBaseline = Current;
         return effects with { Applied = true };
     }
@@ -71,6 +73,11 @@ internal static class StateMigrations
         //    would skip games on that basis (games that were never really verified).
         //  - skip list: its entries (NotBeneficial/Failed) were produced by the same flawed walks, including the
         //    reset pass that cleared and refilled it; stale entries would hide files from the full scan.
-        return new MigrationEffects(Applied: true, ResetGameLog: true, ResetSkipList: true);
+        return new MigrationEffects(Applied: true, ResetGameLog: true, ResetSkipList: true, CatchUp: false);
     }
+
+    // Baseline 2 is not a reset. Builds through 2026.12.04.06 walked only steamapps\common, and only when
+    // StateFlags was exactly 4, so shared installs, soundtracks and workshop were never finished. The game log
+    // for folders those builds did walk is still right and is kept. Apply sets CatchUp; the engine queues the
+    // leftovers and marks sibling app ids complete. It does not start a full scan or change the schedule.
 }

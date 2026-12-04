@@ -14,6 +14,14 @@ internal sealed class WorkUnit
     public bool Recursive = true;    // false for the loose-files unit of a custom folder
     public LibraryInfo Library = null!;
     public AcfInfo? Acf;
+    /// <summary>Every directory in this walk (install folder, workshop, shared depot). Empty means <see cref="Root"/> only.</summary>
+    public List<string> Roots = new();
+    /// <summary>Workshop content folders inside <see cref="Roots"/>. Skipped while Steam is still downloading them.</summary>
+    public List<string> WorkshopRoots = new();
+    /// <summary>Every app that shares this walk, canonical first. Empty for custom folders and sourcemods.</summary>
+    public List<AcfInfo> Apps = new();
+    /// <summary>library|appid for <see cref="Apps"/>, same order.</summary>
+    public List<string> AppKeys = new();
 }
 
 internal sealed class LibraryInfo
@@ -87,12 +95,15 @@ internal static class LibraryDiscovery
                 string p;
                 try { p = Path.GetFullPath(raw).TrimEnd('\\'); } catch { continue; }
                 if (!seen.Add(p)) continue;
+                string steamApps = Path.Combine(p, "steamapps");
+                string common = Path.Combine(steamApps, "common");
                 var lib = new LibraryInfo
                 {
                     Kind = LibraryKind.Steam,
                     Path = p,
-                    SteamAppsDir = Path.Combine(p, "steamapps"),
-                    WalkRoot = Path.Combine(p, "steamapps", "common"),
+                    SteamAppsDir = steamApps,
+                    // Volume check follows an existing content folder. A soundtrack-only library has music\ but no common\.
+                    WalkRoot = Directory.Exists(common) ? common : steamApps,
                 };
                 CheckVolume(lib, settings);
                 result.Add(lib);
@@ -133,7 +144,72 @@ internal static class LibraryDiscovery
         lib.Status = "OK";
     }
 
-    /// <summary>Build ordered work units for all supported libraries.</summary>
+    /// <summary>Folders whose foreground processes should pause compression. Not downloading, temp, or shadercache.</summary>
+    public static IEnumerable<string> MonitorRoots(LibraryInfo lib)
+    {
+        if (lib.Kind != LibraryKind.Steam)
+        {
+            if (!string.IsNullOrEmpty(lib.WalkRoot)) yield return lib.WalkRoot;
+            yield break;
+        }
+        foreach (var name in new[] { "common", "music", "sourcemods" })
+        {
+            string p = Path.Combine(lib.SteamAppsDir, name);
+            if (Directory.Exists(p)) yield return p;
+        }
+        string workshop = Path.Combine(lib.SteamAppsDir, "workshop", "content");
+        if (Directory.Exists(workshop)) yield return workshop;
+    }
+
+    /// <summary>One walk per shared install, plus each sourcemod. Reads manifests and folder names only.</summary>
+    public static List<InstallLayout.Walk> WalksFor(LibraryInfo lib)
+    {
+        var walks = new List<InstallLayout.Walk>();
+        if (lib.Kind != LibraryKind.Steam || !Directory.Exists(lib.SteamAppsDir)) return walks;
+        var apps = InstallLayout.DiscoverApps(lib.Path, lib.SteamAppsDir, ReadAcfs(lib), Directory.Exists);
+        walks.AddRange(InstallLayout.Walks(apps));
+        foreach (var dir in InstallLayout.SourceModFolders(lib.SteamAppsDir))
+        {
+            if (IsReparse(dir)) continue;
+            walks.Add(new InstallLayout.Walk
+            {
+                Key = dir,
+                DisplayName = Path.GetFileName(dir),
+                PrimaryRoot = dir,
+                Roots = new List<string> { dir },
+            });
+        }
+        return walks;
+    }
+
+    public static WorkUnit ToUnit(LibraryInfo lib, InstallLayout.Walk w) => new()
+    {
+        Key = w.Key,
+        DisplayName = string.IsNullOrEmpty(w.DisplayName) ? Path.GetFileName(w.PrimaryRoot) : w.DisplayName,
+        Root = w.PrimaryRoot,
+        Roots = w.Roots.ToList(),
+        WorkshopRoots = w.WorkshopRoots.ToList(),
+        Apps = w.Apps.ToList(),
+        AppKeys = w.AppKeys.ToList(),
+        Acf = w.Apps.Count > 0 ? w.Apps[0] : null,
+        Library = lib,
+    };
+
+    private static List<AcfInfo> ReadAcfs(LibraryInfo lib)
+    {
+        List<string> manifests;
+        try { manifests = Directory.EnumerateFiles(lib.SteamAppsDir, "appmanifest_*.acf").ToList(); }
+        catch (Exception ex) { Log.Write($"Cannot list manifests in {lib.SteamAppsDir}: {ex.Message}"); return new(); }
+        return manifests.Select(AcfInfo.Read).Where(a => a != null).Select(a => a!).ToList();
+    }
+
+    private static bool IsReparse(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch { return true; }
+    }
+
+    /// <summary>Build ordered work units for all supported libraries. One unit per shared folder, not per app id.</summary>
     public static List<WorkUnit> BuildUnits(List<LibraryInfo> libs)
     {
         var units = new List<WorkUnit>();
@@ -143,24 +219,8 @@ internal static class LibraryDiscovery
             var libUnits = new List<WorkUnit>();
             if (lib.Kind == LibraryKind.Steam)
             {
-                IEnumerable<string> manifests;
-                try { manifests = Directory.EnumerateFiles(lib.SteamAppsDir, "appmanifest_*.acf").ToList(); }
-                catch (Exception ex) { Log.Write($"Cannot list manifests in {lib.SteamAppsDir}: {ex.Message}"); manifests = Array.Empty<string>(); }
-                var acfs = manifests.Select(AcfInfo.Read).Where(a => a != null).Select(a => a!)
-                    .OrderBy(a => long.TryParse(a.AppId, out var n) ? n : long.MaxValue).ThenBy(a => a.AppId, StringComparer.Ordinal);
-                foreach (var a in acfs)
-                {
-                    string dir = Path.Combine(lib.WalkRoot, a.InstallDir);
-                    if (!Directory.Exists(dir)) continue;
-                    libUnits.Add(new WorkUnit
-                    {
-                        Key = SteamKey(lib.Path, a.AppId),
-                        DisplayName = string.IsNullOrEmpty(a.Name) ? a.InstallDir : a.Name,
-                        Root = dir,
-                        Library = lib,
-                        Acf = a,
-                    });
-                }
+                foreach (var w in WalksFor(lib))
+                    libUnits.Add(ToUnit(lib, w));
             }
             else
             {
@@ -187,9 +247,12 @@ internal static class LibraryDiscovery
 
     public static string SteamKey(string libPath, string appId) => libPath + "|" + appId;
 
-    public static bool IsUnitExcluded(AppSettings settings, WorkUnit u) =>
-        settings.IsGameExcluded(u.Key)
-        || (u.Library.Kind == LibraryKind.Custom && settings.IsGameExcluded(u.Library.Path));
+    public static bool IsUnitExcluded(AppSettings settings, WorkUnit u)
+    {
+        if (u.AppKeys.Count > 0) return u.AppKeys.Any(settings.IsGameExcluded);
+        return settings.IsGameExcluded(u.Key)
+            || (u.Library.Kind == LibraryKind.Custom && settings.IsGameExcluded(u.Library.Path));
+    }
 
     /// <summary>
     /// Subtract excluded units from <see cref="LibraryInfo.UnitCount"/> and record how many were excluded.
@@ -200,9 +263,10 @@ internal static class LibraryDiscovery
         foreach (var lib in libs)
         {
             var mine = units.Where(u => u.Library == lib).ToList();
-            int excluded = mine.Count(u => IsUnitExcluded(settings, u));
-            lib.ExcludedCount = excluded;
-            lib.UnitCount = mine.Count - excluded;
+            // One walk is one game in the status counts, even when several app ids share the folder.
+            var counts = InstallStats.Counts(mine.Select(u => new InstallStats.UnitCount(IsUnitExcluded(settings, u), false)));
+            lib.ExcludedCount = counts.Excluded;
+            lib.UnitCount = counts.Total;
         }
     }
 
@@ -240,6 +304,8 @@ internal static class LibraryDiscovery
                 var a = AcfInfo.Read(path);
                 if (a != null) keep.Add(SteamKey(lib.Path, a.AppId));
             }
+            foreach (var dir in InstallLayout.SourceModFolders(lib.SteamAppsDir))
+                if (!IsReparse(dir)) keep.Add(dir);
         }
         foreach (var raw in settings.CustomFolders)
         {
@@ -253,9 +319,17 @@ internal static class LibraryDiscovery
         return keep;
     }
 
+    public static List<InstallLayout.AppInstall> AllApps(IEnumerable<LibraryInfo> libs)
+    {
+        var apps = new List<InstallLayout.AppInstall>();
+        foreach (var lib in libs.Where(l => l.Kind == LibraryKind.Steam && Directory.Exists(l.SteamAppsDir)))
+            apps.AddRange(InstallLayout.DiscoverApps(lib.Path, lib.SteamAppsDir, ReadAcfs(lib), Directory.Exists));
+        return apps;
+    }
+
     /// <summary>
     /// Currently installed items that can be shown on the Exclusion list tab: Steam games with an ACF present,
-    /// StateFlags fully installed, and install folder on disk; plus custom folders that still exist.
+    /// a ready FullyInstalled state, and an install or workshop folder on disk; plus sourcemods and custom folders that still exist.
     /// Includes games on unsupported or excluded-drive libraries so they can still be excluded (and aren't pruned).
     /// </summary>
     public static List<ExcludableItem> ListInstalledExcludable(List<LibraryInfo> libs, AppSettings settings)
@@ -263,20 +337,25 @@ internal static class LibraryDiscovery
         var items = new List<ExcludableItem>();
         foreach (var lib in libs.Where(l => l.Kind == LibraryKind.Steam && Directory.Exists(l.SteamAppsDir)))
         {
-            List<string> manifests;
-            try { manifests = Directory.EnumerateFiles(lib.SteamAppsDir, "appmanifest_*.acf").ToList(); }
-            catch (Exception ex) { Log.Write($"Cannot list manifests in {lib.SteamAppsDir}: {ex.Message}"); continue; }
-            foreach (var path in manifests)
+            foreach (var app in InstallLayout.DiscoverApps(lib.Path, lib.SteamAppsDir, ReadAcfs(lib), Directory.Exists))
             {
-                var a = AcfInfo.Read(path);
-                if (a == null || a.StateFlags != SteamGameState.FullyInstalled) continue;
-                string dir = Path.Combine(lib.WalkRoot, a.InstallDir);
-                if (!Directory.Exists(dir)) continue;
-                string name = string.IsNullOrEmpty(a.Name) ? a.InstallDir : a.Name;
+                string name = string.IsNullOrEmpty(app.Acf.Name) ? app.Acf.InstallDir : app.Acf.Name;
                 items.Add(new ExcludableItem
                 {
-                    Key = SteamKey(lib.Path, a.AppId),
-                    DisplayName = $"{name} ({a.AppId})",
+                    Key = app.Key,
+                    DisplayName = $"{name} ({app.Acf.AppId})",
+                    Root = app.InstallRoot ?? app.WorkshopRoot ?? "",
+                    VolumeRoot = lib.VolumeRoot,
+                    LibraryPath = lib.Path,
+                });
+            }
+            foreach (var dir in InstallLayout.SourceModFolders(lib.SteamAppsDir))
+            {
+                if (IsReparse(dir)) continue;
+                items.Add(new ExcludableItem
+                {
+                    Key = dir,
+                    DisplayName = "Source mod: " + Path.GetFileName(dir),
                     Root = dir,
                     VolumeRoot = lib.VolumeRoot,
                     LibraryPath = lib.Path,
