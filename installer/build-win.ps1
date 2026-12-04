@@ -18,12 +18,27 @@ $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repo = Split-Path -Parent $here
+$txt = Join-Path $repo "src\AssetNames.txt"
+$hdr = Join-Path $repo "src\asset-names.h"
+if (-not (Test-Path $txt)) { throw "src/AssetNames.txt not found" }
+$h = @("/* Generated from src/AssetNames.txt. Do not edit by hand; run scripts/gen-asset-names.py. */", "#pragma once", "")
+Get-Content $txt | ForEach-Object {
+    $line = $_.Trim()
+    if (-not $line -or $line.StartsWith("#") -or ($line.IndexOf("=") -lt 0)) { return }
+    $parts = $line.Split("=", 2)
+    $h += "#define SLZX_$($parts[0].Trim()) `"$($parts[1].Trim())`""
+}
+$h += ""
+[IO.File]::WriteAllText($hdr, (($h -join "`n") + "`n"))
+Write-Host "wrote $hdr from AssetNames.txt"
+
 $outDir = Split-Path -Parent $Out
 if ($outDir) { New-Item -ItemType Directory -Force $outDir | Out-Null }
 $res = Join-Path $env:TEMP "steamlzxtray-installer.res"
 # cmd quoting: pass defines without nested PowerShell interpolation issues
 $cmd = @"
-call `"$vcvars`" && rc /nologo /d VER_MAJOR=$major /d VER_MINOR=$minor /d VER_BUILD=$build /d VER_REV=$rev /d VER_STR=\`"$Version\`" /fo `"$res`" `"$here\bootstrap.rc`" && cl /nologo /O2 /MT /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN `"$here\bootstrap.c`" /Fe:`"$Out`" /link `"$res`" winhttp.lib bcrypt.lib version.lib advapi32.lib user32.lib shell32.lib shlwapi.lib gdi32.lib comctl32.lib kernel32.lib /SUBSYSTEM:WINDOWS
+call `"$vcvars`" && rc /nologo /d VER_MAJOR=$major /d VER_MINOR=$minor /d VER_BUILD=$build /d VER_REV=$rev /d VER_STR=\`"$Version\`" /fo `"$res`" `"$here\bootstrap.rc`" && cl /nologo /O1 /MT /W3 /Gy /Gw /GL /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN `"$here\bootstrap.c`" /Fe:`"$Out`" /link `"$res`" winhttp.lib bcrypt.lib version.lib advapi32.lib user32.lib kernel32.lib /INCREMENTAL:NO /OPT:REF /OPT:ICF /LTCG /SUBSYSTEM:WINDOWS
 "@
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "installer build failed with exit $LASTEXITCODE" }

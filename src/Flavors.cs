@@ -29,23 +29,23 @@ internal static class Flavors
     public const string LegacyFrameworkToken = "framework";
 
     /// <summary>The withframework (self-contained) release exe. This is the default update target for that flavor.</summary>
-    public const string WithFrameworkExe = "SteamLZXTray-withframework.exe";
+    public const string WithFrameworkExe = AssetNames.WithFrameworkExe;
     /// <summary>
     /// The native installer published on every release, and the name used at the install and staging path.
     /// Not a flavor asset: app updaters must not treat it as withframework. Older self-contained builds (through
     /// 2026.12.03.06) still look this name up as their update, which is how they reach the installer.
     /// </summary>
-    public const string InstallerExe = "SteamLZXTray.exe";
+    public const string InstallerExe = AssetNames.InstallerExe;
     /// <summary>The name used at the install and staging path (always <see cref="InstallerExe"/>).</summary>
     public const string SelfContainedExe = InstallerExe;
     /// <summary>The noframework release exe (needs the .NET 8 Desktop Runtime). Default update target for that flavor.</summary>
-    public const string FrameworkExe = "SteamLZXTray-noframework.exe";
+    public const string FrameworkExe = AssetNames.FrameworkExe;
     /// <summary>
     /// Asset name used by 2026.12.03.01–.04; accepted as an alias of <see cref="FrameworkExe"/>. Those builds look
     /// this name up on /releases/latest only, so every release still publishes it as a byte-identical copy of the
     /// noframework exe.
     /// </summary>
-    public const string LegacyFrameworkExe = "SteamLZXTray-framework.exe";
+    public const string LegacyFrameworkExe = AssetNames.LegacyFrameworkExe;
 
     /// <summary>
     /// Exe assets published on every release: the installer (for old self-contained /latest lookups and for people who

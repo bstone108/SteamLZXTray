@@ -19,8 +19,7 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <tlhelp32.h>
-#include <commctrl.h>
-#include <shellapi.h>
+#include "../src/asset-names.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,19 +32,18 @@
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
-#pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "shlwapi.lib")
-#pragma comment(lib, "gdi32.lib")
-#pragma comment(lib, "comctl32.lib")
 #endif
 
 #define EXIT_EVENT   L"Local\\SteamLZXTray.Exit.v1"
 #define SHOW_EVENT   L"Local\\SteamLZXTray.ShowWindow.v1"
-#define INSTALLER    "SteamLZXTray.exe"
-#define WITH_EXE     "SteamLZXTray-withframework.exe"
-#define NO_EXE       "SteamLZXTray-noframework.exe"
-#define LEGACY_NO    "SteamLZXTray-framework.exe"
-#define SUMS_NAME    "SHA256SUMS.txt"
+#ifndef SLZX_InstallerExe
+#error "src/asset-names.h is missing; generate it from src/AssetNames.txt"
+#endif
+#define INSTALLER    SLZX_InstallerExe
+#define WITH_EXE     SLZX_WithFrameworkExe
+#define NO_EXE       SLZX_FrameworkExe
+#define LEGACY_NO    SLZX_LegacyFrameworkExe
+#define SUMS_NAME    SLZX_SumsName
 #define API_URL      L"https://api.github.com/repos/bstone108/SteamLZXTray/releases?per_page=100"
 #define WM_APP_STATUS (WM_APP + 1)
 #define WM_APP_DONE   (WM_APP + 2)
@@ -254,8 +252,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             WS_CHILD | WS_VISIBLE | SS_LEFT,
             16, 16, 420, 120, hwnd, (HMENU)1, g_inst, NULL);
         g_status = t;
-        HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-        if (font) SendMessageW(t, WM_SETFONT, (WPARAM)font, TRUE);
         return 0;
     }
     case WM_APP_STATUS:
@@ -599,6 +595,28 @@ done_read:
     return ok;
 }
 
+
+static int http_get_retry(const wchar_t *url, char **outBody, size_t *outLen, wchar_t *linkHdr, size_t linkCap, const wchar_t *destFile)
+{
+    DWORD delay = 500;
+    for (int attempt = 1; attempt <= 12; attempt++)
+    {
+        if (attempt > 1)
+        {
+            char m[160];
+            snprintf(m, sizeof(m), "retrying network request (attempt %d/12, waiting %u ms)", attempt, (unsigned)delay);
+            log_line(m);
+            Sleep(delay);
+            if (delay < 30000) delay *= 2;
+        }
+        if (outBody) *outBody = NULL;
+        if (http_get(url, outBody, outLen, linkHdr, linkCap, destFile)) return 1;
+        if (outBody && *outBody) { free(*outBody); *outBody = NULL; }
+        if (destFile) DeleteFileW(destFile);
+    }
+    return 0;
+}
+
 static int next_page_url(const wchar_t *link, wchar_t *out, size_t cap)
 {
     out[0] = 0;
@@ -875,9 +893,13 @@ static const char *pick_flavor_name(const release_t *r, int lite)
     return NULL;
 }
 
-/* Prefer the installer's own release; otherwise the newest published release
- * newer than the already-installed copy that has this flavor + SHA256SUMS. */
-static const release_t *pick_release(const release_t *list, int n, int lite, const ver_t *installed, const char **exeName)
+/* Prefer this installer's own release's flavor asset; otherwise the newest
+ * published release newer than the already-installed copy that has this flavor
+ * plus SHA256SUMS. If no flavor asset can be matched, fall back to the newest
+ * installer (SteamLZXTray.exe) newer than this one (and newer than the installed
+ * app). The caller must refuse to relaunch when that file is the same version
+ * or hash as this process. */
+static const release_t *pick_flavor_release(const release_t *list, int n, int lite, const ver_t *installed, const char **exeName)
 {
     *exeName = NULL;
     const release_t *same = NULL;
@@ -913,6 +935,69 @@ static const release_t *pick_release(const release_t *list, int n, int lite, con
     return best;
 }
 
+static const release_t *pick_newer_installer(const release_t *list, int n, const ver_t *installed, const char **exeName)
+{
+    *exeName = NULL;
+    const release_t *best = NULL;
+    for (int i = 0; i < n; i++)
+    {
+        const release_t *r = &list[i];
+        if (r->draft || r->pre || !r->ver.ok) continue;
+        if (cmp_ver(&r->ver, &g_selfVer) <= 0) continue;
+        if (installed && installed->ok && cmp_ver(&r->ver, installed) <= 0) continue;
+        if (!has_sums(r)) continue;
+        char u[1024];
+        if (!asset_url(r, INSTALLER, u, sizeof(u))) continue;
+        if (!best || cmp_ver(&r->ver, &best->ver) > 0) best = r;
+    }
+    if (best) *exeName = INSTALLER;
+    return best;
+}
+
+static const release_t *pick_release(const release_t *list, int n, int lite, const ver_t *installed, const char **exeName, int *installerFallback)
+{
+    *installerFallback = 0;
+    const release_t *r = pick_flavor_release(list, n, lite, installed, exeName);
+    if (r && *exeName) return r;
+    r = pick_newer_installer(list, n, installed, exeName);
+    if (r && *exeName) { *installerFallback = 1; return r; }
+    return NULL;
+}
+
+static int launch_other_installer(const wchar_t *path, int updateFlag, int wait)
+{
+    wchar_t dir[MAX_PATH];
+    wcsncpy(dir, path, MAX_PATH - 1);
+    dir[MAX_PATH - 1] = 0;
+    wchar_t *slash = wcsrchr(dir, L'\\');
+    if (!slash) slash = wcsrchr(dir, L'/');
+    if (slash) *slash = 0;
+    else wcscpy(dir, L".");
+    wchar_t cmd[MAX_PATH + 40];
+    if (updateFlag)
+        _snwprintf(cmd, MAX_PATH + 40, L"\"%s\" --update", path);
+    else
+        _snwprintf(cmd, MAX_PATH + 40, L"\"%s\"", path);
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessW(path, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi))
+        return 0;
+    int ok = 1;
+    if (wait)
+    {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        ok = (code == 0);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return ok;
+}
+
 static int list_releases(release_t **list, int *count)
 {
     *list = NULL;
@@ -928,7 +1013,7 @@ static int list_releases(release_t **list, int *count)
         char *body = NULL;
         size_t len = 0;
         wchar_t link[4096];
-        if (!http_get(url, &body, &len, link, 4096, NULL) || !body)
+        if (!http_get_retry(url, &body, &len, link, 4096, NULL) || !body)
         {
             free(body);
             return 0;
@@ -942,16 +1027,28 @@ static int list_releases(release_t **list, int *count)
 
 /* ---------------- files, processes, pipe ---------------- */
 
-static int copy_with_retry(const wchar_t *src, const wchar_t *dst, DWORD timeoutMs)
+/* Waits with no time limit while the destination is locked; a long compression
+ * can keep the installed exe busy. Only fails if the source disappears. */
+static int copy_with_retry(const wchar_t *src, const wchar_t *dst)
 {
     wchar_t tmp[MAX_PATH];
     _snwprintf(tmp, MAX_PATH, L"%s.new", dst);
-    DWORD start = GetTickCount();
+    DWORD start = GetTickCount(), lastNote = start;
     for (;;)
     {
+        if (GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES) return 0;
         if (CopyFileW(src, tmp, FALSE) && MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
             return 1;
-        if (GetTickCount() - start > timeoutMs) return 0;
+        DWORD err = GetLastError();
+        DWORD now = GetTickCount();
+        if (now - lastNote >= 30000)
+        {
+            char m[256];
+            snprintf(m, sizeof(m), "install path is busy (error %u); retrying, no time limit (%.1f min)",
+                (unsigned)err, (now - start) / 60000.0);
+            log_line(m);
+            lastNote = now;
+        }
         Sleep(500);
     }
 }
@@ -1166,7 +1263,8 @@ static int pipe_hello(char *reply, size_t cap)
     char v[64], req[128];
     format_ver(&g_selfVer, v, sizeof(v));
     snprintf(req, sizeof(req), "HELLO %s", v);
-    return pipe_request(req, reply, cap, 5000, 30000);
+    /* The running copy may be between pipe instances; keep trying for two minutes. */
+    return pipe_request(req, reply, cap, 120000, 30000);
 }
 
 static int pipe_staged(const ver_t *ver, const wchar_t *dir, char *reply, size_t cap)
@@ -1175,7 +1273,22 @@ static int pipe_staged(const ver_t *ver, const wchar_t *dir, char *reply, size_t
     format_ver(ver, v, sizeof(v));
     WideCharToMultiByte(CP_UTF8, 0, dir, -1, d, (int)sizeof(d), NULL, NULL);
     snprintf(req, sizeof(req), "STAGED %s %s", v, d);
-    return pipe_request(req, reply, cap, 10000, 30000);
+    DWORD delay = 500;
+    for (int attempt = 1; attempt <= 24; attempt++)
+    {
+        if (!pipe_request(req, reply, cap, 30000, 30000))
+        {
+            reply[0] = 0;
+            return 0;
+        }
+        if (_stricmp(reply, "Busy") != 0) return 1;
+        char m[128];
+        snprintf(m, sizeof(m), "running copy is busy; retrying STAGED (attempt %d/24)", attempt);
+        log_line(m);
+        Sleep(delay);
+        if (delay < 8000) delay *= 2;
+    }
+    return 1;
 }
 
 static int write_text_utf8(const wchar_t *path, const char *text)
@@ -1203,7 +1316,7 @@ static int do_install(const wchar_t *payload, int isUpdate)
     stop_running_instance();
     set_status(L"Copying the new build into place...");
     mkdir_p(g_installDir);
-    if (!copy_with_retry(payload, g_installPath, 3 * 60 * 1000))
+    if (!copy_with_retry(payload, g_installPath))
     {
         fail(L"Could not copy the new build into the install folder (the file may be locked). See the log for details.");
         if (g_updateFlag && GetFileAttributesW(g_installPath) != INVALID_FILE_ATTRIBUTES)
@@ -1315,13 +1428,12 @@ static DWORD WINAPI worker(LPVOID unused)
     const ver_t *floor = (g_haveInstalled && g_installedVer.ok) ? &g_installedVer : NULL;
     /* During --update the running copy is older and waiting; still never pick <= installed. */
     const char *exeName = NULL;
-    const release_t *rel = pick_release(rels, nrel, lite, floor, &exeName);
+    int installerFallback = 0;
+    const release_t *rel = pick_release(rels, nrel, lite, floor, &exeName, &installerFallback);
     if (!rel || !exeName)
     {
         free(rels);
-        fail(lite
-            ? L"No newer release includes the lite (noframework) build. Nothing was installed."
-            : L"No newer release includes the full (withframework) build. Nothing was installed.");
+        fail(L"No release has the required app build, and no newer installer is available. Nothing was installed.");
         return 1;
     }
 
@@ -1334,7 +1446,7 @@ static DWORD WINAPI worker(LPVOID unused)
     }
 
     char pickm[256];
-    snprintf(pickm, sizeof(pickm), "chose %s from %s", exeName, rel->tag);
+    snprintf(pickm, sizeof(pickm), "chose %s from %s%s", exeName, rel->tag, installerFallback ? " (installer fallback)" : "");
     log_line(pickm);
 
     wchar_t tmpDir[MAX_PATH], payload[MAX_PATH], sumsPath[MAX_PATH], wurl[2048];
@@ -1343,57 +1455,56 @@ static DWORD WINAPI worker(LPVOID unused)
     _snwprintf(payload, MAX_PATH, L"%s\\payload.exe", tmpDir);
     _snwprintf(sumsPath, MAX_PATH, L"%s\\SHA256SUMS.txt", tmpDir);
 
-    set_status(lite ? L"Downloading the lite build..." : L"Downloading the full build...");
-    utf8_to_wide(exeUrl, wurl, 2048);
-    if (!http_get(wurl, NULL, NULL, NULL, 0, payload))
-    {
-        free(rels);
-        fail(L"The download failed. Check your internet connection and try again.");
-        return 1;
-    }
-    utf8_to_wide(sumsUrl, wurl, 2048);
-    if (!http_get(wurl, NULL, NULL, NULL, 0, sumsPath))
-    {
-        free(rels);
-        fail(L"Could not download SHA256SUMS.txt. Nothing was installed.");
-        return 1;
-    }
+    if (installerFallback)
+        set_status(L"No matching app build on any newer release. Downloading the newest installer...");
+    else
+        set_status(lite ? L"Downloading the lite build..." : L"Downloading the full build...");
 
-    set_status(L"Verifying the download...");
-    HANDLE sh = CreateFileW(sumsPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (sh == INVALID_HANDLE_VALUE)
-    {
-        free(rels);
-        fail(L"Could not read SHA256SUMS.txt.");
-        return 1;
-    }
-    DWORD ssz = GetFileSize(sh, NULL);
-    char *sumsText = (char *)malloc((ssz == INVALID_FILE_SIZE ? 0 : ssz) + 1);
-    DWORD rd = 0;
-    if (!sumsText || !ReadFile(sh, sumsText, ssz, &rd, NULL))
-    {
-        CloseHandle(sh);
-        free(sumsText);
-        free(rels);
-        fail(L"Could not read SHA256SUMS.txt.");
-        return 1;
-    }
-    sumsText[rd] = 0;
-    CloseHandle(sh);
-
+    int verified = 0;
     char expect[65], actual[65];
-    if (!hash_of_sums(sumsText, exeName, expect))
+    for (int tryDown = 1; tryDown <= 5 && !verified; tryDown++)
     {
+        if (tryDown > 1)
+        {
+            char m[128];
+            snprintf(m, sizeof(m), "download did not verify; retrying (%d/5)", tryDown);
+            log_line(m);
+            set_status(L"Verification failed. Retrying the download...");
+        }
+        utf8_to_wide(exeUrl, wurl, 2048);
+        if (!http_get_retry(wurl, NULL, NULL, NULL, 0, payload))
+            continue;
+        utf8_to_wide(sumsUrl, wurl, 2048);
+        if (!http_get_retry(wurl, NULL, NULL, NULL, 0, sumsPath))
+            continue;
+
+        set_status(L"Verifying the download...");
+        HANDLE sh = CreateFileW(sumsPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (sh == INVALID_HANDLE_VALUE) continue;
+        DWORD ssz = GetFileSize(sh, NULL);
+        char *sumsText = (char *)malloc((ssz == INVALID_FILE_SIZE ? 0 : ssz) + 1);
+        DWORD rd = 0;
+        if (!sumsText || !ReadFile(sh, sumsText, ssz, &rd, NULL))
+        {
+            CloseHandle(sh);
+            free(sumsText);
+            continue;
+        }
+        sumsText[rd] = 0;
+        CloseHandle(sh);
+        if (!hash_of_sums(sumsText, exeName, expect))
+        {
+            free(sumsText);
+            continue;
+        }
         free(sumsText);
-        free(rels);
-        fail(L"SHA256SUMS.txt does not list the downloaded file. Nothing was installed.");
-        return 1;
+        if (sha256_file(payload, actual) && hex_eq(actual, expect))
+            verified = 1;
     }
-    free(sumsText);
-    if (!sha256_file(payload, actual) || !hex_eq(actual, expect))
+    if (!verified)
     {
         free(rels);
-        fail(L"The download did not match SHA256SUMS.txt. Nothing was installed.");
+        fail(L"The download could not be verified against SHA256SUMS.txt. Nothing was installed.");
         return 1;
     }
     log_line("download verified");
@@ -1412,7 +1523,31 @@ static DWORD WINAPI worker(LPVOID unused)
         return 1;
     }
 
-    /* Manual launch with a running copy that speaks the link: stage the REAL exe
+    if (installerFallback)
+    {
+        char selfHash[65];
+        if (!sha256_file(g_selfPath, selfHash) || hex_eq(actual, selfHash) || cmp_ver(&payloadVer, &g_selfVer) <= 0)
+        {
+            free(rels);
+            fail(L"This installer is already the newest, and no release has the required app build. Nothing was installed.");
+            return 1;
+        }
+        set_status(L"Starting the newer installer...");
+        if (!launch_other_installer(payload, g_updateFlag, g_updateFlag ? 1 : 0))
+        {
+            free(rels);
+            fail(L"The newer installer could not be started. Nothing was installed.");
+            if (g_updateFlag && GetFileAttributesW(g_installPath) != INVALID_FILE_ATTRIBUTES)
+                show_running();
+            return 1;
+        }
+        log_line("handed off to a newer installer");
+        free(rels);
+        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_DONE, 0, 0);
+        return 0;
+    }
+
+        /* Manual launch with a running copy that speaks the link: stage the REAL exe
      * and STAGED it, so the running copy's OfferManualStaged checks pass
      * (version, SHA256, Prefer) and it later launches the real app with --update. */
     if (!g_updateFlag)
@@ -1485,26 +1620,30 @@ static void init_paths(void)
     }
 }
 
+static int has_flag(const wchar_t *flag)
+{
+    const wchar_t *cmd = GetCommandLineW();
+    size_t n = wcslen(flag);
+    for (const wchar_t *p = cmd; *p; p++)
+    {
+        if (_wcsnicmp(p, flag, n) != 0) continue;
+        wchar_t before = (p == cmd) ? L' ' : p[-1];
+        wchar_t after = p[n];
+        if ((before == L' ' || before == L'	' || before == L'"') &&
+            (after == 0 || after == L' ' || after == L'	' || after == L'"'))
+            return 1;
+    }
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
-    (void)prev; (void)show;
+    (void)prev; (void)show; (void)cmd;
     g_inst = inst;
     InitializeCriticalSection(&g_lock);
     init_paths();
     set_ua();
-
-    int argc = 0;
-    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv)
-    {
-        for (int i = 1; i < argc; i++)
-            if (_wcsicmp(argv[i], L"--update") == 0) g_updateFlag = 1;
-        LocalFree(argv);
-    }
-    (void)cmd;
-
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
-    InitCommonControlsEx(&icc);
+    g_updateFlag = has_flag(L"--update");
 
     if (!create_ui())
     {

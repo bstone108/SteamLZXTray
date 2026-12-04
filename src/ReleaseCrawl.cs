@@ -63,6 +63,31 @@ internal static class ReleaseCrawl
         return null;
     }
 
+    /// <summary>
+    /// Newest published installer (SteamLZXTray.exe + SHA256SUMS.txt) that is newer than
+    /// <paramref name="self"/> and, when set, newer than <paramref name="installed"/>.
+    /// The native installer uses this when no flavor asset is available; the caller must
+    /// still refuse to relaunch when the downloaded file is the same version or hash as itself.
+    /// </summary>
+    public static ReleasePick? PickNewerInstaller(IEnumerable<ReleaseAssetList> releases, Version self, Version? installed = null)
+    {
+        ReleasePick? best = null;
+        foreach (var r in releases)
+        {
+            if (r.Draft || r.Prerelease) continue;
+            if (r.Version is not Version v) continue;
+            if (v <= self) continue;
+            if (installed != null && v <= installed) continue;
+            string? exe = PickInstaller(r);
+            if (exe == null) continue;
+            if (!r.AssetUrls.TryGetValue(exe, out var exeUrl) || string.IsNullOrEmpty(exeUrl)) continue;
+            if (!TrySumsUrl(r, out var sumsUrl) || string.IsNullOrEmpty(sumsUrl)) continue;
+            if (best == null || v > best.Version)
+                best = new ReleasePick(r.Tag, v, exe, exeUrl, sumsUrl);
+        }
+        return best;
+    }
+
     static bool TrySumsUrl(ReleaseAssetList r, out string? url)
     {
         foreach (var name in r.AssetNames)

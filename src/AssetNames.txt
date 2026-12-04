@@ -1,0 +1,9 @@
+# Release asset file names. This is the single source of truth for the app
+# updater (C#) and the native installer (C). Edit this file, then run
+# scripts/gen-asset-names.py (Makefile and installer/build-win.ps1 do that
+# automatically) so a rename updates both.
+InstallerExe=SteamLZXTray.exe
+WithFrameworkExe=SteamLZXTray-withframework.exe
+FrameworkExe=SteamLZXTray-noframework.exe
+LegacyFrameworkExe=SteamLZXTray-framework.exe
+SumsName=SHA256SUMS.txt

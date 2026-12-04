@@ -51,6 +51,7 @@ var tests = new (string Name, Action Body)[]
     ("Release assets: SHA256SUMS lookup by flavor filename; local sums always name SteamLZXTray.exe; installer is not a flavor asset", ReleaseAssetSums),
     ("Release assets: withframework/noframework names and aliases; installer is never chosen as a flavor update; stamps alias", ReleaseAssetNameFallbackAndFlavorAlias),
     ("Release crawl: newest flavor asset, then installer fallback; never downgrade", ReleaseCrawlRules),
+    ("Asset names are shared with the native installer; installer fallback to a newer installer never relaunches itself", SharedAssetNamesAndInstallerFallback),
     ("Instance link protocol: HELLO/SHOW/STAGED requests and replies", InstanceLinkProtocol),
     ("Instance link over a real named pipe: version exchange and staged offer", InstanceLinkPipe),
     ("Instance link: no running copy (or a pre-link build) -> null, so the launched copy falls back", InstanceLinkAbsent),
@@ -1367,6 +1368,71 @@ static void ReleaseCrawlRules()
     Check(ReleaseCrawl.NextPageUrl("<https://api.github.com/repos/bstone108/SteamLZXTray/releases?page=2>; rel=\"last\"") == null,
         "a Link without rel=next yields no page");
 }
+
+static void SharedAssetNamesAndInstallerFallback()
+{
+    string dir = AppContext.BaseDirectory;
+    string txtPath = Path.Combine(dir, "AssetNames.txt");
+    string hPath = Path.Combine(dir, "asset-names.h");
+    Check(File.Exists(txtPath) && File.Exists(hPath), "AssetNames.txt and asset-names.h are copied next to the test exe");
+    var fromTxt = new Dictionary<string, string>();
+    foreach (var raw in File.ReadAllLines(txtPath))
+    {
+        string line = raw.Trim();
+        if (line.Length == 0 || line[0] == '#' || !line.Contains('=')) continue;
+        var parts = line.Split('=', 2);
+        fromTxt[parts[0].Trim()] = parts[1].Trim();
+    }
+    Check(fromTxt["InstallerExe"] == AssetNames.InstallerExe
+        && fromTxt["WithFrameworkExe"] == AssetNames.WithFrameworkExe
+        && fromTxt["FrameworkExe"] == AssetNames.FrameworkExe
+        && fromTxt["LegacyFrameworkExe"] == AssetNames.LegacyFrameworkExe
+        && fromTxt["SumsName"] == AssetNames.SumsName,
+        "generated C# AssetNames matches src/AssetNames.txt");
+    Check(Flavors.InstallerExe == AssetNames.InstallerExe
+        && Flavors.WithFrameworkExe == AssetNames.WithFrameworkExe
+        && Flavors.FrameworkExe == AssetNames.FrameworkExe
+        && Flavors.LegacyFrameworkExe == AssetNames.LegacyFrameworkExe,
+        "Flavors aliases the shared names, so a rename in AssetNames.txt updates the app updater");
+    string header = File.ReadAllText(hPath);
+    foreach (var kv in fromTxt)
+        Check(header.Contains("#define SLZX_" + kv.Key + " \"" + kv.Value + "\""),
+            "asset-names.h defines SLZX_" + kv.Key + " from the same file");
+
+    const string inst = "SteamLZXTray.exe";
+    const string sums = "SHA256SUMS.txt";
+    var self = new Version(2026, 12, 4, 1);
+    var installed = new Version(2026, 11, 28, 20);
+
+    var newer = ReleaseCrawl.PickNewerInstaller(new[]
+    {
+        TestRelease("v2026.12.04.02", false, false, inst, sums),
+        TestRelease("v2026.12.04.01", false, false, inst, sums),
+        TestRelease("v2026.12.04.03", false, false, inst, sums),
+    }, self, installed);
+    Check(newer != null && newer.Tag == "v2026.12.04.03" && newer.ExeName == inst,
+        "installer fallback picks the newest installer newer than itself");
+
+    Check(ReleaseCrawl.PickNewerInstaller(new[]
+    {
+        TestRelease("v2026.12.04.01", false, false, inst, sums),
+        TestRelease("v2026.11.28.20", false, false, inst, sums),
+    }, self, installed) == null, "does not relaunch the same-version or older installer");
+
+    Check(ReleaseCrawl.PickNewerInstaller(new[]
+    {
+        TestRelease("v2026.12.04.02", false, false, inst, sums),
+    }, self, new Version(2026, 12, 4, 2)) == null,
+        "does not pick an installer that would downgrade the installed app");
+
+    Check(ReleaseCrawl.PickNewerInstaller(new[]
+    {
+        TestRelease("v2026.12.04.02", true, false, inst, sums),
+        TestRelease("v2026.12.04.03", false, true, inst, sums),
+        TestRelease("v2026.12.04.02", false, false, inst), // no sums
+    }, self, installed) == null, "drafts, prereleases, and installers without SHA256SUMS are skipped");
+}
+
 
 static void ExtractFolderFrameworkDependent()
 {
