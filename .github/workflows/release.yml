@@ -1,7 +1,9 @@
 name: Release
 
 # Builds only when a version tag is pushed (v2026.11.26.01 style). No builds on push/PR.
-# workflow_dispatch builds an artifact for testing but never publishes a release.
+# workflow_dispatch on a branch builds an artifact and does not publish. Dispatch on a tag
+# also publishes (github.ref_type is tag). If a tag-push run arrives later, Create GitHub
+# Release leaves an already-published release alone instead of failing.
 on:
   push:
     tags:
@@ -96,8 +98,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $v = '${{ steps.ver.outputs.version }}'
+          $tag = $env:GITHUB_REF_NAME
+          # A tag-push run can arrive several minutes late. If a workflow_dispatch on this tag
+          # already published the release, do not fail.
+          gh release view $tag --json tagName *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; leaving it as-is."
+            exit 0
+          }
           $notes = "Steam LZX Tray $v`n`nWindows 10/11 x64, unsigned. Two single-file builds:`n`n- SteamLZXTray.exe — self-contained (the .NET 8 runtime is bundled; nothing else to install). Older builds auto-update to this file.`n- SteamLZXTray-framework.exe — smaller, framework-dependent. Needs the .NET 8 Desktop Runtime (Windows Desktop Runtime x64) from https://dot.net/v8. If the runtime is missing, the .NET host shows its own prompt.`n`nAutomatic updates stay on the flavor you already have. To switch, run the other exe yourself (same version or newer). An older copy is never installed over a newer one.`n`nRun the exe once: it installs itself to %LOCALAPPDATA%\Programs\SteamLZXTray and starts in the tray.`n`nVerify with SHA256SUMS.txt."
-          gh release create "$env:GITHUB_REF_NAME" `
+          gh release create "$tag" `
             dist-release/SteamLZXTray.exe `
             dist-release/SteamLZXTray-framework.exe `
             dist-release/SHA256SUMS.txt `
