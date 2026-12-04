@@ -3,7 +3,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace SteamLZXTray;
 
-internal enum CompressResult { Compressed, AlreadyCompressed, Unverified, InUse, NotBeneficial, Failed, Retryable, Gone }
+internal enum CompressResult { Compressed, AlreadyCompressed, Unverified, InUse, NotBeneficial, Failed, Retryable, Gone, Skipped }
 
 internal enum DecompressResult { Removed, NotCompressed, InUse, Failed, Retryable, Gone }
 
@@ -187,6 +187,7 @@ internal static class FileOps
     {
         saved = 0; detail = "";
         long before = Native.CompressedSize(path);   // real allocation now (already-compressed files are small)
+        bool clearedSparse = false;
 
         using (var h = OpenExclusive(path, Native.FILE_FLAG_SEQUENTIAL_SCAN, out int err))
         {
@@ -205,6 +206,23 @@ internal static class FileOps
                 return CompressResult.AlreadyCompressed;
             }
 
+            // Under this exclusive handle: clear the sparse flag only when the allocated ranges are
+            // exactly [0, size). A failed query or any hole (no 4 KiB tolerance) skips the file.
+            bool sparse = IsSparseFile(path);
+            bool? covers = null;
+            if (sparse)
+            {
+                var ranges = Native.QueryAllocatedRanges(h, size);
+                covers = ranges == null ? null : FileWalk.CoversExactly(size, ranges);
+                if (FileWalk.ShouldSkipSparse(true, covers))
+                {
+                    detail = ranges == null
+                        ? "FSCTL_QUERY_ALLOCATED_RANGES failed; sparse flag left set"
+                        : "sparse file has a hole; sparse flag left set";
+                    return CompressResult.Skipped;
+                }
+            }
+
             bool haveTimes = Native.GetFileTime(h, out long ct, out long at, out long wt);
             var input = new Native.WOF_FILE_LZX_INPUT
             {
@@ -214,11 +232,7 @@ internal static class FileOps
                 FpAlgorithm = Native.FILE_PROVIDER_COMPRESSION_LZX,
                 FpFlags = 0,
             };
-            // WOF refuses an already-sparse source. A fully allocated sparse file (no holes) is cleared
-            // with FSCTL_SET_SPARSE SetSparse=false and the SET is tried once more. A file with holes is not.
-            bool sparse = IsSparseFile(path);
-            bool fullyAllocated = FileWalk.IsFullyAllocated(size, before);
-            err = SetLzxBacking(h, input, sparse, fullyAllocated);
+            err = SetLzxBacking(h, input, sparse, covers == true, ref clearedSparse);
             bool ok = err == 0;
 
             // Restore original timestamps so last-modified times stay the same.
@@ -244,6 +258,10 @@ internal static class FileOps
         var post = QueryWof(path, out int verr);
         if (post != WofState.BackedLzx)
         {
+            // SET did not leave LZX in place. When the file is plain again, put the sparse flag back.
+            // A failed query (Unknown) is left alone: the backing may still be there.
+            if (post == WofState.NotBacked && FileWalk.ShouldRestoreSparse(clearedSparse, false))
+                RestoreSparse(path);
             detail = $"SET reported success but the file does not report WOF LZX ({post}, Win32 {verr})";
             return CompressResult.Unverified;
         }
@@ -254,7 +272,9 @@ internal static class FileOps
         if (after < 0 || after >= before)
         {
             // No real savings: undo so the file stays a plain file, and remember it.
-            RemoveBacking(path);
+            // If the sparse flag was cleared to make SET succeed, put it back. The file had no holes,
+            // so clearing it did not allocate extra space; restoring the flag does not punch holes.
+            RemoveBacking(path, restoreSparse: FileWalk.ShouldRestoreSparse(clearedSparse, false));
             detail = "no savings";
             return CompressResult.NotBeneficial;
         }
@@ -269,32 +289,61 @@ internal static class FileOps
     }
 
     /// <summary>
-    /// FSCTL_SET_SPARSE with SetSparse = 0. A null input would set the flag. Safe only when the file has no holes;
-    /// the caller checks that. Requires write data or write attributes, which the exclusive open has.
+    /// FSCTL_SET_SPARSE. SetSparse 0 clears the flag; 1 sets it without punching holes.
+    /// Clearing is safe only when the file has no holes; the caller checks that.
+    /// Requires write data or write attributes, which the exclusive open has.
     /// </summary>
-    private static bool ClearSparse(SafeFileHandle h)
+    private static bool SetSparse(SafeFileHandle h, bool sparse)
     {
-        var buf = new Native.FILE_SET_SPARSE_BUFFER { SetSparse = 0 };
+        var buf = new Native.FILE_SET_SPARSE_BUFFER { SetSparse = sparse ? (byte)1 : (byte)0 };
         return Native.DeviceIoControl(h, Native.FSCTL_SET_SPARSE, ref buf, 1, IntPtr.Zero, 0, out _, IntPtr.Zero);
     }
 
-    private static int SetLzxBacking(SafeFileHandle h, Native.WOF_FILE_LZX_INPUT input, bool sparse, bool fullyAllocated)
+    private static int SetLzxBacking(SafeFileHandle h, Native.WOF_FILE_LZX_INPUT input, bool sparse, bool coversExactly, ref bool clearedSparse)
     {
-        return FileWalk.Apply(sparse, fullyAllocated, clearFirst =>
+        bool cleared = false;
+        int err = FileWalk.Apply(sparse, coversExactly, clearFirst =>
         {
-            if (clearFirst && !ClearSparse(h)) return Marshal.GetLastWin32Error();
+            if (clearFirst)
+            {
+                if (!SetSparse(h, false)) return Marshal.GetLastWin32Error();
+                cleared = true;
+            }
             var local = input;
             bool setOk = Native.DeviceIoControl(h, Native.FSCTL_SET_EXTERNAL_BACKING, ref local,
                 Marshal.SizeOf<Native.WOF_FILE_LZX_INPUT>(), IntPtr.Zero, 0, out _, IntPtr.Zero);
             return setOk ? 0 : Marshal.GetLastWin32Error();
+        }, () =>
+        {
+            // SET failed after the clear. Put the flag back on this same handle before it closes.
+            if (cleared && SetSparse(h, true)) cleared = false;
         });
+        clearedSparse = cleared;
+        return err;
     }
 
-    /// <summary>Undo a SET that saved nothing (best effort, preserves timestamps).</summary>
-    private static void RemoveBacking(string path)
+    /// <summary>
+    /// Undo a SET that saved nothing (best effort, preserves timestamps).
+    /// When <paramref name="restoreSparse"/> is set, the sparse attribute is put back after the backing is gone.
+    /// </summary>
+    private static void RemoveBacking(string path, bool restoreSparse = false)
     {
         using var h = OpenExclusive(path, 0, out _);
-        if (!h.IsInvalid) DeleteBacking(h);
+        if (h.IsInvalid) return;
+        bool haveTimes = Native.GetFileTime(h, out long ct, out long at, out long wt);
+        DeleteBacking(h);
+        if (restoreSparse) SetSparse(h, true);
+        if (haveTimes) Native.SetFileTime(h, ref ct, ref at, ref wt);
+    }
+
+    /// <summary>Put FILE_ATTRIBUTE_SPARSE_FILE back. Does not punch holes and does not remove WOF backing.</summary>
+    private static void RestoreSparse(string path)
+    {
+        using var h = OpenExclusive(path, 0, out _);
+        if (h.IsInvalid) return;
+        bool haveTimes = Native.GetFileTime(h, out long ct, out long at, out long wt);
+        SetSparse(h, true);
+        if (haveTimes) Native.SetFileTime(h, ref ct, ref at, ref wt);
     }
 
     /// <summary>

@@ -75,8 +75,8 @@ var tests = new (string Name, Action Body)[]
     ("Flavor switch: noframework removes all unpack folders and known leftover runtime files in the install dir; self-contained keeps only its unpack folder; user data is never touched", FlavorSwitchRuntimeCleanup),
     ("Drive idle: WOF/System leftover is ignored, other-app I/O is detected, including during compact and right after a file; same for every published name", OtherIoDetectionIgnoresOwnAndSeesOtherApps),
     ("Status page: drive total and other-apps use the same EMA window, so other never reads higher than total", StatusPageDriveRatesStayConsistent),
-    ("Fully allocated sparse files are compressed (sparse flag cleared if WOF refuses); holes, encrypted, offline and cloud files stay skipped", SparseFullyAllocatedIsCompressed),
-    ("Mid-update ACF does not start a walk; the settled ACF does, and the replaced file is attempted", MidUpdateWaitsThenWalksReplacedFile),
+    ("Sparse files: one full allocated range is cleared and compressed; a 4 KiB hole or a failed query is skipped and not cleared; undo restores the flag", SparseAllocatedRanges),
+    ("Stale StagingSize, TargetBuildID and Bytes* stay installed; StateFlags 1042 is counted and a triggered walk waits", StaleManifestCountsAndLiveUpdateWaits),
 };
 
 int failed = 0;
@@ -359,7 +359,6 @@ static void VdfParses()
         Check(acf != null, "parsed");
         Check(acf!.AppId == "570" && acf.Name == "Dota 2" && acf.InstallDir == "dota 2 beta", "strings");
         Check(acf.BuildId == "999" && acf.LastUpdated == "1700000000" && acf.SizeOnDisk == "123" && acf.StateFlags == 4, "fingerprint fields");
-        Check(acf.StagingSize == 0 && acf.TargetBuildId == "", "absent StagingSize and TargetBuildID are settled");
         var snap = SteamGameState.FromAcf(acf);
         Check(snap.Name == "Dota 2" && snap.BuildId == "999" && snap.StateFlags == 4, "FromAcf");
     }
@@ -2215,49 +2214,87 @@ static void StatusPageDriveRatesStayConsistent()
     Check(other <= total, "SmoothDiskPair caps a stale other-apps value by the smoothed total");
 }
 
-static void SparseFullyAllocatedIsCompressed()
+static void SparseAllocatedRanges()
 {
     const uint archive = 0x20;
     // Voyagers of Nera: pakchunk0-Windows.pak (27.84 GiB) and the listen-server exe (171.8 MiB).
-    // Size on disk equalled the logical size, and both were Archive|SparseFile.
     const long pak = 27_84L * 1024 * 1024 * 1024 / 100; // 27.84 GiB
     const long exe = 171_8L * 1024 * 1024 / 10;         // 171.8 MiB
     const long min = 4096;
 
-    static (int Compressed, int Skipped) Tally(FileWalkKind kind, int win32) => kind switch
+    // One range covering the file: the sparse flag is cleared and the file is compressed.
+    foreach (var logical in new[] { pak, exe })
     {
-        FileWalkKind.AlreadyCompressed => (0, 0),
-        FileWalkKind.Skip => (0, 1),
-        _ => win32 == 0 ? (1, 0) : (0, 1),
-    };
-
-    foreach (var (logical, alloc) in new[] { (pak, pak), (exe, exe), (pak, pak + 4096) })
-    {
-        var kind = FileWalk.Classify(archive | FileWalk.Sparse, logical, min, false, 0, false, false, alloc);
+        var full = new[] { new FileWalk.ByteRange(0, logical) };
+        Check(FileWalk.CoversExactly(logical, full), $"one full range covers {logical}");
+        var kind = FileWalk.Classify(archive | FileWalk.Sparse, logical, min, false, 0, false, false);
         int calls = 0;
-        int err = FileWalk.Apply(true, FileWalk.IsFullyAllocated(logical, alloc), clearFirst =>
+        bool restored = false;
+        int err = FileWalk.Apply(true, true, clearFirst =>
         {
             calls++;
             return clearFirst ? 0 : 50; // WOF refuses the sparse source, then accepts it
-        });
-        var (compressed, skipped) = Tally(kind, err);
-        Check(kind == FileWalkKind.Compress && compressed == 1 && skipped == 0 && calls == 2,
-            $"fully allocated sparse file is compressed, not skipped (logical {logical}, alloc {alloc}, kind {kind}, err {err}, calls {calls})");
+        }, () => restored = true);
+        Check(kind == FileWalkKind.Compress && err == 0 && calls == 2 && !restored,
+            $"full range is cleared and compressed (logical {logical}, calls {calls}, err {err})");
+        Check(!FileWalk.ShouldSkipSparse(true, true), "a full cover is not a skip");
     }
+
+    // Two adjacent ranges are the same as one full range.
+    Check(FileWalk.CoversExactly(pak, new[] { new FileWalk.ByteRange(0, pak / 2), new FileWalk.ByteRange(pak / 2, pak - pak / 2) }),
+        "adjacent ranges that meet exactly are a full cover");
+    // A cluster-rounded tail still covers the logical end. A shortfall does not.
+    Check(FileWalk.CoversExactly(exe, new[] { new FileWalk.ByteRange(0, exe + 4096) }), "a range past EOF still covers the file");
 
     // WOF accepts the sparse file on the first try: still compressed, flag left alone.
     int plainCalls = 0;
-    int plain = FileWalk.Apply(true, true, _ => { plainCalls++; return 0; });
-    Check(plain == 0 && plainCalls == 1, "a sparse file WOF accepts is compressed without clearing the flag");
+    bool plainRestored = false;
+    int plain = FileWalk.Apply(true, true, _ => { plainCalls++; return 0; }, () => plainRestored = true);
+    Check(plain == 0 && plainCalls == 1 && !plainRestored, "a sparse file WOF accepts is compressed without clearing the flag");
 
-    var holes = FileWalk.Classify(archive | FileWalk.Sparse, pak, min, false, 0, false, false, pak / 10);
-    Check(holes == FileWalkKind.Skip, "sparse file with holes is skipped");
-    Check(!FileWalk.ShouldClearSparseAndRetry(50, true, false), "a hole is not unsparsed (that would allocate the gap)");
-    Check(Tally(holes, 50).Skipped == 1 && Tally(holes, 50).Compressed == 0, "holes count as skipped");
+    // A hole of 4 KiB is not cleared and is skipped. The old GetCompressedFileSize check allowed that shortfall.
+    foreach (var (logical, ranges, why) in new (long, FileWalk.ByteRange[], string)[]
+    {
+        (pak, new[] { new FileWalk.ByteRange(0, pak - 4096) }, "4 KiB hole at the end"),
+        (8192, new[] { new FileWalk.ByteRange(0, 4096) }, "4 KiB file that is only half allocated"),
+        (pak, new[] { new FileWalk.ByteRange(0, 4096), new FileWalk.ByteRange(8192, pak - 8192) }, "4 KiB hole in the middle"),
+        (pak, Array.Empty<FileWalk.ByteRange>(), "no allocated ranges"),
+    })
+    {
+        Check(!FileWalk.CoversExactly(logical, ranges), why + " is not a full cover");
+        Check(FileWalk.ShouldSkipSparse(true, false), why + " is skipped");
+        Check(!FileWalk.ShouldClearSparseAndRetry(50, true, false), why + " is not cleared");
+        int calls = 0;
+        // The walk does not call Apply when the query says there is a hole. Guard that a call with
+        // coversExactly false also refuses to clear.
+        int err = FileWalk.Apply(true, false, clearFirst => { calls++; return clearFirst ? 0 : 50; });
+        Check(err == 50 && calls == 1, why + " does not clear or retry");
+    }
 
-    // Already WOF: the file is sparse and its allocation is small, but it is not a hole to skip.
-    var backed = FileWalk.Classify(FileWalk.Sparse, pak, min, false, 0, false, true, pak / 3);
-    Check(backed == FileWalkKind.AlreadyCompressed && Tally(backed, 0).Skipped == 0, "WOF-backed sparse file is already compressed");
+    // A failed query (null) means no clear and a skip.
+    Check(!FileWalk.CoversExactly(pak, null), "a failed query is not a cover");
+    Check(FileWalk.ShouldSkipSparse(true, null), "a failed query skips the sparse file");
+    Check(!FileWalk.ShouldClearSparseAndRetry(50, true, false), "a failed query does not clear");
+    int failedCalls = 0;
+    int failed = FileWalk.Apply(true, false, clearFirst => { failedCalls++; return clearFirst ? 0 : 87; });
+    Check(failed == 87 && failedCalls == 1, "a failed query does not retry after WOF refuses");
+
+    // SET failed after the clear: the flag is restored. A kept compression is not.
+    bool rolledBack = false;
+    int rolled = FileWalk.Apply(true, true, clearFirst => clearFirst ? 87 : 50, () => rolledBack = true);
+    Check(rolled == 87 && rolledBack, "a failed compress after the clear restores the sparse flag");
+    Check(FileWalk.ShouldRestoreSparse(clearedSparse: true, compressionKept: false), "undoing compression restores the flag");
+    Check(!FileWalk.ShouldRestoreSparse(clearedSparse: true, compressionKept: true), "a kept compression leaves the flag cleared");
+    Check(!FileWalk.ShouldRestoreSparse(clearedSparse: false, compressionKept: false), "a file that was not cleared is not restored");
+
+    bool undone = false;
+    int kept = FileWalk.Apply(true, true, clearFirst => clearFirst ? 0 : 50, () => undone = true);
+    Check(kept == 0 && !undone && FileWalk.ShouldRestoreSparse(true, false),
+        "clear-then-success does not restore yet; a later undo does");
+
+    // Already WOF: the file is sparse, but it is not a hole to skip.
+    var backed = FileWalk.Classify(FileWalk.Sparse, pak, min, false, 0, false, true);
+    Check(backed == FileWalkKind.AlreadyCompressed, "WOF-backed sparse file is already compressed");
 
     foreach (var (bit, why) in new (uint, string)[]
     {
@@ -2268,19 +2305,22 @@ static void SparseFullyAllocatedIsCompressed()
         (FileWalk.NtfsCompressed, "NTFS-compressed"),
     })
     {
-        var kind = FileWalk.Classify(bit, pak, min, false, 0, false, false, pak);
+        var kind = FileWalk.Classify(bit, pak, min, false, 0, false, false);
         Check(kind == FileWalkKind.Skip, why + " stays skipped");
     }
 
-    Check(FileWalk.Classify(archive, pak, min, false, 0, false, false, pak) == FileWalkKind.Compress, "an ordinary file is unchanged");
+    Check(FileWalk.Classify(archive, pak, min, false, 0, false, false) == FileWalkKind.Compress, "an ordinary file is unchanged");
+    Check(FileWalk.Classify(archive | FileWalk.Sparse, pak, min, false, 0, false, false) == FileWalkKind.Compress,
+        "a sparse file is attempted; holes are decided from the allocated ranges, not the attribute");
     Check(!FileWalk.ShouldClearSparseAndRetry(FileWalk.ErrorNotBeneficial, true, true), "not-beneficial is not a sparse refusal");
     Check(!FileWalk.ShouldClearSparseAndRetry(FileWalk.ErrorDiskFull, true, true), "disk full is not a sparse refusal");
     Check(!FileWalk.ShouldClearSparseAndRetry(FileWalk.ErrorSharingViolation, true, true), "in use is not a sparse refusal");
 }
 
-static void MidUpdateWaitsThenWalksReplacedFile()
+static void StaleManifestCountsAndLiveUpdateWaits()
 {
-    const string key = @"D:\SteamLibrary|2183920";
+    const string staleKey = @"D:\SteamLibrary|2183920";
+    const string haloKey = @"D:\SteamLibrary|976730";
     AcfInfo? Read(string body)
     {
         string path = TempFile(body);
@@ -2288,7 +2328,8 @@ static void MidUpdateWaitsThenWalksReplacedFile()
         finally { try { File.Delete(path); } catch { } }
     }
 
-    var mid = Read("""
+    // Idle install. StateFlags is 4. StagingSize, TargetBuildID and the Bytes* counters are stale leftovers.
+    var stale = Read("""
         "AppState"
         {
             "appid" "2183920"
@@ -2298,76 +2339,88 @@ static void MidUpdateWaitsThenWalksReplacedFile()
             "buildid" "100"
             "TargetBuildID" "200"
             "StagingSize" "29890000000"
+            "BytesToDownload" "1000"
+            "BytesDownloaded" "0"
+            "BytesToStage" "1000"
+            "BytesStaged" "0"
             "LastUpdated" "1"
             "SizeOnDisk" "2"
         }
         """);
-    if (mid == null) throw new Exception("mid-update manifest did not parse");
-    Check(mid.TargetBuildId == "200" && mid.StagingSize == 29890000000L && mid.BuildId == "100", "mid-update manifest fields");
-    var midState = SteamGameState.FromAcf(mid);
-    Check(!SteamGameState.IsFullyInstalled(mid), "FullyInstalled bit with a different target build and staging bytes is not ready");
-    Check(!SteamUpdateQueue.ShouldQueue(mid.StateFlags, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false,
-            stagingSize: mid.StagingSize, buildId: mid.BuildId, targetBuildId: mid.TargetBuildId),
-        "watcher does not queue a mid-update manifest");
-    Check(!SteamUpdateQueue.ShouldStartTriggered(key, midState), "a triggered walk does not start mid-update");
+    if (stale == null) throw new Exception("stale manifest did not parse");
+    Check(stale.StateFlags == 4 && stale.BuildId == "100", "stale manifest keeps the installed flags and build");
+    Check(SteamGameState.IsFullyInstalled(stale) && SteamGameState.IsCounted(stale), "flags 4 is installed; stale fields are ignored");
+    Check(!SteamGameState.IsUpdating(stale.StateFlags), "flags 4 is not an update");
+    var staleState = SteamGameState.FromAcf(stale);
+    Check(SteamUpdateQueue.ShouldQueue(stale.StateFlags, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "watcher queues a flags-4 game even when the ACF still has stale staging fields");
+    Check(SteamUpdateQueue.ShouldStartTriggered(staleKey, staleState), "a triggered walk does not wait on stale StagingSize or TargetBuildID");
+    SameSet(PropertyNames(staleState), new[] { "Name", "BuildId", "LastUpdated", "SizeOnDisk", "StateFlags" },
+        "staging fields are not stored in state.json");
 
-    // Each signal on its own is enough, including the busy bits the flag check already knew.
-    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled, 0, "100", "200"), "TargetBuildID != buildid");
-    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled, 1, "100", "100"), "StagingSize != 0");
-    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.UpdateRunning, 0, "100", "100"), "update running");
-    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.Staging, 0, "100", "100"), "staged");
-    Check(!SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled | SteamGameState.UpdateStarted, 0, "100", "100"), "update started");
-    Check(SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled, 0, "100", "0"), "TargetBuildID 0 is not a mismatch");
-    Check(SteamGameState.IsFullyInstalled(SteamGameState.FullyInstalled, 0, "100", ""), "missing TargetBuildID is settled");
+    var (staleWalks, staleCounts) = CountDiscovered(stale);
+    Check(staleWalks.Count == 1 && staleWalks[0].Apps.Count == 1 && staleWalks[0].Apps[0].AppId == "2183920",
+        "flags 4 with stale StagingSize, TargetBuildID and Bytes* is discovered");
+    Check(staleCounts.Total == 1 && staleCounts.Done == 1, "that game is counted in the total");
 
-    var settled = Read("""
-        "AppState"
-        {
-            "appid" "2183920"
-            "name" "Voyagers of Nera"
-            "StateFlags" "4"
-            "installdir" "Voyagers of Nera"
-            "buildid" "200"
-            "TargetBuildID" "200"
-            "StagingSize" "0"
-            "LastUpdated" "2"
-            "SizeOnDisk" "3"
-        }
-        """);
-    if (settled == null) throw new Exception("settled manifest did not parse");
-    Check(SteamGameState.IsFullyInstalled(settled), "settled manifest is ready");
-    var settledState = SteamGameState.FromAcf(settled);
-    Check(SteamUpdateQueue.ShouldQueue(settled.StateFlags, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false,
-            stagingSize: settled.StagingSize, buildId: settled.BuildId, targetBuildId: settled.TargetBuildId),
-        "watcher queues the settled manifest");
-    Check(SteamUpdateQueue.ShouldStartTriggered(key, settledState), "the settled manifest starts the walk");
-    SameSet(PropertyNames(settledState), new[] { "Name", "BuildId", "LastUpdated", "SizeOnDisk", "StateFlags" },
-        "a settled game does not add staging fields to state.json");
+    // Halo: 1042 = UpdateRequired | Locked | UpdateStarted. No FullyInstalled bit. Still on disk.
+    const int haloFlags = 1042;
+    Check(haloFlags == (SteamGameState.UpdateRequired | SteamGameState.Locked | SteamGameState.UpdateStarted),
+        "1042 is UpdateRequired | Locked | UpdateStarted");
+    Check(SteamGameState.IsUpdating(haloFlags), "1042 is a live update");
+    Check(!SteamGameState.IsFullyInstalled(haloFlags), "1042 is not ready to compress");
+    Check(SteamGameState.IsCounted(haloFlags), "1042 is still counted");
+    var halo = Acf("976730", "Halo Infinite", "Halo Infinite", haloFlags, "50");
+    Check(SteamGameState.IsCounted(halo) && !SteamGameState.IsFullyInstalled(halo), "Halo's manifest is counted and not ready");
+    var haloState = SteamGameState.FromAcf(halo);
+    Check(!SteamUpdateQueue.ShouldQueue(haloFlags, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "a scan does not queue Halo while the update bits are set");
+    Check(!SteamUpdateQueue.ShouldStartTriggered(haloKey, haloState), "a triggered walk waits while StateFlags is 1042");
+    var (haloWalks, haloCounts) = CountDiscovered(halo);
+    Check(haloWalks.Count == 1 && haloWalks[0].Apps[0].AppId == "976730", "StateFlags 1042 is discovered");
+    Check(haloCounts.Total == 1, "StateFlags 1042 is counted");
 
-    var lastKnown = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
-    {
-        [key] = new SteamGameState { Name = "Voyagers of Nera", BuildId = "100", LastUpdated = "1", SizeOnDisk = "2", StateFlags = SteamGameState.FullyInstalled },
-    };
-    var during = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { [key] = midState };
-    Check(SteamUpdateQueue.DetectChanges(during, null, lastKnown, _ => false, Array.Empty<string>()).Count == 0,
-        "a scan does not queue the game while the manifest is mid-update");
-    var done = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { [key] = settledState };
-    var queued = SteamUpdateQueue.DetectChanges(done, null, lastKnown, _ => false, Array.Empty<string>());
-    Check(queued.Count == 1 && queued[0].Key == key, "the same scan queues it once the manifest has settled");
+    // A game that is actually gone is not counted. An update that is only "available" is not updating.
+    Check(!SteamGameState.IsCounted(SteamGameState.Uninstalled), "uninstalled is not counted");
+    Check(!SteamGameState.IsCounted(SteamGameState.FullyInstalled | SteamGameState.FilesMissing), "files missing is not counted");
+    Check(!SteamGameState.IsUpdating(SteamGameState.FullyInstalled | SteamGameState.UpdateRequired),
+        "UpdateRequired alone is an available update, not an active one");
+    Check(SteamGameState.IsUpdating(SteamGameState.FullyInstalled | SteamGameState.UpdatePaused), "a paused update waits");
 
-    // Steam replaced the pak and the listen server. The old skip-list identity (size + mtime) does not match,
-    // and both new files are sparse but fully allocated, so the walk attempts them.
+    // Per-app state is kept while the ACF is still in the library. .08 dropping the app from discovery
+    // did not, by itself, delete savings or the exclusion: both prune only when the key is not kept.
+    var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { staleKey, haloKey };
+    var catalogued = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { @"D:\SteamLibrary" };
+    var pruned = AppSettings.KeysToPrune(new[] { staleKey, haloKey }, keep, catalogued, steamFound: true);
+    Check(pruned.Count == 0, "an app that disappeared from an older discovery pass is not pruned while its ACF is kept");
+
+    // Steam replaced the pak. The old skip-list identity still skips; a new fully allocated sparse file is attempted.
     const long pak = 27_84L * 1024 * 1024 * 1024 / 100;
     const long exe = 171_8L * 1024 * 1024 / 10;
     const long oldPak = pak - 50_000_000L;
-    Check(FileWalk.Classify(0x20 | FileWalk.Sparse, oldPak, 4096, false, 0, skipListed: true, false, oldPak) == FileWalkKind.Skip,
+    Check(FileWalk.Classify(0x20 | FileWalk.Sparse, oldPak, 4096, false, 0, skipListed: true, false) == FileWalkKind.Skip,
         "the previous file identity can still be skip-listed");
     foreach (var size in new[] { pak, exe })
     {
-        var kind = FileWalk.Classify(0x20 | FileWalk.Sparse, size, 4096, false, 0, skipListed: false, false, size);
+        var kind = FileWalk.Classify(0x20 | FileWalk.Sparse, size, 4096, false, 0, skipListed: false, false);
+        Check(FileWalk.CoversExactly(size, new[] { new FileWalk.ByteRange(0, size) }), "the replaced file has no hole");
         int err = FileWalk.Apply(true, true, clearFirst => clearFirst ? 0 : 87);
         Check(kind == FileWalkKind.Compress && err == 0, "the replaced file is attempted and compressed");
     }
+}
+
+static (List<InstallLayout.Walk> Walks, (int Done, int Total, int Excluded) Counts) CountDiscovered(AcfInfo acf)
+{
+    string root = Path.Combine(Path.GetTempPath(), "lzxcount-" + Guid.NewGuid().ToString("N"));
+    string apps = Path.Combine(root, "steamapps");
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(apps, "common", acf.InstallDir));
+        var walks = InstallLayout.Walks(InstallLayout.DiscoverApps(root, apps, new[] { acf }, Directory.Exists));
+        var counts = InstallStats.Counts(walks.Select(_ => new InstallStats.UnitCount(false, true)));
+        return (walks, counts);
+    }
+    finally { try { Directory.Delete(root, true); } catch { } }
 }
 
 sealed class FakeLinkHost : IInstanceLinkHost
