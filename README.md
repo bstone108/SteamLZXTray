@@ -6,13 +6,17 @@ You don't have to set anything up. The first time you run it, it installs itself
 
 ## Download and install
 
-Get the latest build from [Releases](https://github.com/bstone108/SteamLZXTray/releases/latest). It runs on 64-bit Windows 10 or 11. The download is not signed, so SmartScreen may warn you the first time: choose **More info**, then **Run anyway**.
+Get the latest build from [Releases](https://github.com/bstone108/SteamLZXTray/releases/latest). It runs on 64-bit Windows 10 or 11. Windows may warn you the first time, because the file is not signed. Choose **More info**, then **Run anyway**.
 
-- **SteamLZXTray.exe** is the installer, and the one to download. It needs nothing but Windows. It checks whether the .NET 8 Desktop Runtime is already installed, downloads the matching app, and installs it.
-- **SteamLZXTray-withframework.exe** is the app with .NET included.
-- **SteamLZXTray-noframework.exe** is a smaller copy of the app. It needs the [.NET 8 Desktop Runtime](https://dot.net/v8) (x64).
+You can run any of the three files. Each one installs the app.
 
-Run the file. The first run copies the app to `%LOCALAPPDATA%\Programs\SteamLZXTray`, adds a Start menu shortcut, turns on Start with Windows, and opens it in the tray.
+- **SteamLZXTray-withframework.exe** includes .NET. It works on any PC. The file is bigger.
+- **SteamLZXTray-noframework.exe** is smaller. It needs the .NET 8 Desktop Runtime already installed.
+- **SteamLZXTray.exe** is just an installer. It checks your PC and downloads the right copy. It needs an internet connection.
+
+If you don't know whether you have .NET installed, download **SteamLZXTray.exe**. It will figure it out.
+
+The first run puts the app in `%LOCALAPPDATA%\Programs\SteamLZXTray`, adds a Start menu shortcut, turns on Start with Windows, and opens it in the tray.
 
 ## Day to day
 
