@@ -33,12 +33,21 @@ $h += ""
 [IO.File]::WriteAllText($hdr, (($h -join "`n") + "`n"))
 Write-Host "wrote $hdr from AssetNames.txt"
 
+# Release-feed logic tests (installer/tests): run before building; a failure stops the build.
+$objDir = Join-Path $env:TEMP "steamlzxtray-installer-obj"
+New-Item -ItemType Directory -Force $objDir | Out-Null
+$testExe = Join-Path $objDir "release_logic_tests.exe"
+cmd /c "call `"$vcvars`" >nul && cl /nologo /W3 /D_CRT_SECURE_NO_WARNINGS /Fo`"$objDir\\`" `"$here\tests\release_logic_tests.c`" `"$here\release_logic.c`" /Fe:`"$testExe`""
+if ($LASTEXITCODE -ne 0) { throw "release logic tests failed to build (exit $LASTEXITCODE)" }
+& $testExe
+if ($LASTEXITCODE -ne 0) { throw "release logic tests failed (exit $LASTEXITCODE)" }
+
 $outDir = Split-Path -Parent $Out
 if ($outDir) { New-Item -ItemType Directory -Force $outDir | Out-Null }
 $res = Join-Path $env:TEMP "steamlzxtray-installer.res"
 # cmd quoting: pass defines without nested PowerShell interpolation issues
 $cmd = @"
-call `"$vcvars`" && rc /nologo /d VER_MAJOR=$major /d VER_MINOR=$minor /d VER_BUILD=$build /d VER_REV=$rev /d VER_STR=\`"$Version\`" /fo `"$res`" `"$here\bootstrap.rc`" && cl /nologo /O1 /MT /W3 /Gy /Gw /GL /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN `"$here\bootstrap.c`" /Fe:`"$Out`" /link `"$res`" winhttp.lib bcrypt.lib version.lib advapi32.lib user32.lib kernel32.lib /INCREMENTAL:NO /OPT:REF /OPT:ICF /LTCG /SUBSYSTEM:WINDOWS
+call `"$vcvars`" && rc /nologo /d VER_MAJOR=$major /d VER_MINOR=$minor /d VER_BUILD=$build /d VER_REV=$rev /d VER_STR=\`"$Version\`" /fo `"$res`" `"$here\bootstrap.rc`" && cl /nologo /O1 /MT /W3 /Gy /Gw /GL /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /Fo`"$objDir\\`" `"$here\bootstrap.c`" `"$here\release_logic.c`" /Fe:`"$Out`" /link `"$res`" winhttp.lib bcrypt.lib version.lib advapi32.lib user32.lib kernel32.lib /INCREMENTAL:NO /OPT:REF /OPT:ICF /LTCG /SUBSYSTEM:WINDOWS
 "@
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "installer build failed with exit $LASTEXITCODE" }

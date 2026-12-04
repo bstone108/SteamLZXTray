@@ -2,7 +2,7 @@
 # Usage: make VER=$(tr -d '\n' < ../VERSION.txt)
 # CI uses MSVC /MT on windows-latest; this target is for import verification on Linux.
 
-VER ?= 2026.12.04.04
+VER ?= 2026.12.04.05
 CC  ?= x86_64-w64-mingw32-gcc
 WINDRES ?= x86_64-w64-mingw32-windres
 OBJDUMP ?= x86_64-w64-mingw32-objdump
@@ -23,7 +23,7 @@ LIBS = -lwinhttp -lbcrypt -lversion -ladvapi32 -luser32
 
 OUT ?= SteamLZXTray.exe
 
-.PHONY: all clean verify-imports names
+.PHONY: all clean verify-imports names test
 
 all: names $(OUT) verify-imports
 
@@ -33,8 +33,12 @@ names:
 bootstrap.res: bootstrap.rc bootstrap.manifest ../src/app.ico ../src/asset-names.h
 	$(WINDRES) $(CPPFLAGS) -O coff -o $@ bootstrap.rc
 
-$(OUT): bootstrap.c bootstrap.res ../src/asset-names.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ bootstrap.c bootstrap.res $(LIBS)
+$(OUT): bootstrap.c release_logic.c release_logic.h bootstrap.res ../src/asset-names.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ bootstrap.c release_logic.c bootstrap.res $(LIBS)
+
+# Release-feed logic tests (plain C; runs on the build machine).
+test: names
+	cc -std=c99 -Wall -Wextra -O1 -o release_logic_tests tests/release_logic_tests.c release_logic.c && ./release_logic_tests
 
 verify-imports: $(OUT)
 	@echo "=== Imported DLLs ==="
@@ -47,4 +51,4 @@ verify-imports: $(OUT)
 	@echo "OK: no hostfxr/coreclr/hostpolicy/mscoree/vcruntime/msvcp imports"
 
 clean:
-	rm -f $(OUT) bootstrap.res
+	rm -f $(OUT) bootstrap.res release_logic_tests

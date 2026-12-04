@@ -27,6 +27,8 @@
     <Compile Include="../../src/AssetNames.g.cs" Link="src/AssetNames.g.cs" />
     <Compile Include="../../src/Flavors.cs" Link="src/Flavors.cs" />
     <Compile Include="../../src/ReleaseCrawl.cs" Link="src/ReleaseCrawl.cs" />
+    <Compile Include="../../src/UpdateSkipList.cs" Link="src/UpdateSkipList.cs" />
+    <Compile Include="../../src/ResumableDownload.cs" Link="src/ResumableDownload.cs" />
     <Compile Include="../../src/SteamUpdateQueue.cs" Link="src/SteamUpdateQueue.cs" />
     <Compile Include="../../src/LeftoverCleanup.cs" Link="src/LeftoverCleanup.cs" />
     <Compile Include="../../src/VolumeOtherIo.cs" Link="src/VolumeOtherIo.cs" />
@@ -34,5 +36,6 @@
     <Compile Include="../../src/WofInfo.cs" Link="src/WofInfo.cs" />
     <None Include="../../src/AssetNames.txt" Link="AssetNames.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../src/asset-names.h" Link="asset-names.h" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../installer/release_logic.h" Link="release_logic.h" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

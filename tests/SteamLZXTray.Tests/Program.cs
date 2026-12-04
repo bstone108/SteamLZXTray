@@ -40,7 +40,7 @@ var tests = new (string Name, Action Body)[]
     ("Update handoff: --update skips the window wait but still pauses first", HandoffUpdateFlagSkipsWindowWait),
     ("Update handoff: reopening the window while paused does not abort it", HandoffWindowReopenedKeepsGoing),
     ("Update handoff: re-verification failure resumes work, no launch", HandoffVerifyFailureResumes),
-    ("Update handoff: installer fails to start or ends early -> work resumes", HandoffLaunchFailureResumes),
+    ("Update handoff: installer fails to start, ends early, or has nothing to install -> work resumes (nothing-to-install reported separately)", HandoffLaunchFailureResumes),
     ("Update handoff: auto-install turned off while the window is open -> abandoned, never paused", HandoffAbandonedWhenAutoOff),
     ("Update handoff: app exit while waiting for the file cancels without resuming", HandoffCancelledOnExit),
     ("Update handoff: a higher version replaces the pending one until the launch is committed", HandoffReplaceKeepsHigher),
@@ -51,7 +51,12 @@ var tests = new (string Name, Action Body)[]
     ("Release assets: SHA256SUMS lookup by flavor filename; local sums always name SteamLZXTray.exe; installer is not a flavor asset", ReleaseAssetSums),
     ("Release assets: withframework/noframework names and aliases; installer is never chosen as a flavor update; stamps alias", ReleaseAssetNameFallbackAndFlavorAlias),
     ("Release crawl: newest flavor asset, then installer fallback; never downgrade", ReleaseCrawlRules),
-    ("Asset names are shared with the native installer; installer fallback to a newer installer never relaunches itself", SharedAssetNamesAndInstallerFallback),
+    ("Asset names and the nothing-to-install exit code are shared with the native installer", SharedAssetNamesAndInstallerFallback),
+    ("Release crawl: a broken newest release falls back to an older still-newer one, then to the installer; never below the running copy", ReleaseCandidatesFallBack),
+    ("Update skip list: broken assets (by upload id) and installers with nothing to install are skipped until a re-upload or a newer release", UpdateSkipListRules),
+    ("Release list JSON: asset ids are read, so a re-uploaded asset is a new candidate", ReleaseAssetIdsParsed),
+    ("Update path brute force: random feeds with broken assets always end at the newest usable build, never loop, never relaunch an installer that had nothing", UpdatePathBruteForce),
+    ("Downloads resume after a dropped connection (Range) and have no total time limit, only a limit on silence", ResumableDownloadRules),
     ("Instance link protocol: HELLO/SHOW/STAGED requests and replies", InstanceLinkProtocol),
     ("Instance link over a real named pipe: version exchange and staged offer", InstanceLinkPipe),
     ("Instance link: no running copy (or a pre-link build) -> null, so the launched copy falls back", InstanceLinkAbsent),
@@ -689,14 +694,14 @@ static void CheckboxHitTest()
 // ---------------------------------------------------------------------- update handoff
 
 static (UpdateHandoff Handoff, FakeUpdateHost Host, List<string> Events) NewHandoff(
-    bool windowOpen = false, bool verifyOk = true, Func<Task?>? launch = null)
+    bool windowOpen = false, bool verifyOk = true, Func<Task<int>?>? launch = null)
 {
     var events = new List<string>();
     var host = new FakeUpdateHost(events) { WindowOpen = windowOpen };
     var staged = new StagedUpdate("v2099.01.01.01", Path.GetTempPath());
     var handoff = new UpdateHandoff(staged, host,
         _ => { lock (events) events.Add("verify"); return verifyOk; },
-        _ => { lock (events) events.Add("launch"); return launch != null ? launch() : new TaskCompletionSource().Task; },
+        _ => { lock (events) events.Add("launch"); return launch != null ? launch() : new TaskCompletionSource<int>().Task; },
         _ => { }, TimeSpan.FromMilliseconds(10));
     return (handoff, host, events);
 }
@@ -780,11 +785,18 @@ static void HandoffLaunchFailureResumes()
     Check(outcome == HandoffOutcome.LaunchFailed, "could not start: outcome " + outcome);
     Check(Joined(ev) == "hold,wait-held,verify,save,launch,end-hold", "could not start: " + Joined(ev));
 
-    var (h2, host2, ev2) = NewHandoff(launch: () => Task.CompletedTask); // installer exited without stopping us
+    var (h2, host2, ev2) = NewHandoff(launch: () => Task.FromResult(1)); // installer exited without stopping us
     host2.Held.SetResult();
     outcome = h2.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
     Check(outcome == HandoffOutcome.LaunchFailed, "ended early: outcome " + outcome);
     Check(Joined(ev2).EndsWith("launch,end-hold"), "ended early: " + Joined(ev2));
+
+    // The native installer found nothing for this copy: a distinct outcome, so the updater stops relaunching it.
+    var (h3, host3, ev3) = NewHandoff(launch: () => Task.FromResult(UpdateHandoff.NothingToInstallExitCode));
+    host3.Held.SetResult();
+    outcome = h3.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
+    Check(outcome == HandoffOutcome.NothingToInstall, "nothing to install: outcome " + outcome);
+    Check(Joined(ev3).EndsWith("launch,end-hold"), "nothing to install resumes work: " + Joined(ev3));
 }
 
 static void HandoffAbandonedWhenAutoOff()
@@ -815,7 +827,7 @@ static void HandoffReplaceKeepsHigher()
     var host = new FakeUpdateHost(events);
     var lower = new StagedUpdate("v2099.01.01.01", Path.GetTempPath());
     var higher = new StagedUpdate("v2099.01.01.02", Path.GetTempPath());
-    var h = new UpdateHandoff(lower, host, _ => true, u => { lock (launched) launched.Add(u.Tag); return new TaskCompletionSource().Task; }, _ => { }, TimeSpan.FromMilliseconds(10));
+    var h = new UpdateHandoff(lower, host, _ => true, u => { lock (launched) launched.Add(u.Tag); return new TaskCompletionSource<int>().Task; }, _ => { }, TimeSpan.FromMilliseconds(10));
     using var cts = new CancellationTokenSource();
     _ = h.RunAsync(cts.Token);
     Eventually(() => Joined(events) == "hold,wait-held", "paused: " + Joined(events));
@@ -1405,38 +1417,242 @@ static void SharedAssetNamesAndInstallerFallback()
         Check(header.Contains("#define SLZX_" + kv.Key + " \"" + kv.Value + "\""),
             "asset-names.h defines SLZX_" + kv.Key + " from the same file");
 
-    const string inst = "SteamLZXTray.exe";
-    const string sums = "SHA256SUMS.txt";
-    var self = new Version(2026, 12, 4, 1);
-    var installed = new Version(2026, 11, 28, 20);
+    // The installer's own candidate logic is tested in C (installer/tests/release_logic_tests.c, run by the build).
+    string logicH = Path.Combine(dir, "release_logic.h");
+    Check(File.Exists(logicH) && File.ReadAllText(logicH).Contains("#define EXIT_NOTHING_TO_INSTALL " + UpdateHandoff.NothingToInstallExitCode),
+        "installer/release_logic.h uses the same nothing-to-install exit code as the app");
+}
 
-    var newer = ReleaseCrawl.PickNewerInstaller(new[]
+static ReleaseAssetList TestReleaseIds(string tag, params (string Name, long Id)[] assets) =>
+    new()
     {
-        TestRelease("v2026.12.04.02", false, false, inst, sums),
-        TestRelease("v2026.12.04.01", false, false, inst, sums),
-        TestRelease("v2026.12.04.03", false, false, inst, sums),
-    }, self, installed);
-    Check(newer != null && newer.Tag == "v2026.12.04.03" && newer.ExeName == inst,
-        "installer fallback picks the newest installer newer than itself");
+        Tag = tag,
+        Version = Versions.Parse(tag),
+        AssetNames = assets.Select(a => a.Name).ToList(),
+        AssetUrls = assets.ToDictionary(a => a.Name, a => "https://example.invalid/" + tag + "/" + a.Name, StringComparer.OrdinalIgnoreCase),
+        AssetIds = assets.ToDictionary(a => a.Name, a => a.Id, StringComparer.OrdinalIgnoreCase),
+    };
 
-    Check(ReleaseCrawl.PickNewerInstaller(new[]
+static void ReleaseCandidatesFallBack()
+{
+    const string inst = "SteamLZXTray.exe", wf = "SteamLZXTray-withframework.exe", nf = "SteamLZXTray-noframework.exe", sums = "SHA256SUMS.txt";
+    var running = new Version(2026, 12, 4, 1);
+    var feed = new[]
     {
-        TestRelease("v2026.12.04.01", false, false, inst, sums),
-        TestRelease("v2026.11.28.20", false, false, inst, sums),
-    }, self, installed) == null, "does not relaunch the same-version or older installer");
+        TestRelease("v2026.12.04.03", false, false, inst, wf, nf, sums),
+        TestRelease("v2026.12.04.05", false, false, inst, wf, nf, sums),
+        TestRelease("v2026.12.04.04", false, false, inst, wf, sums),
+        TestRelease("v2026.12.04.01", false, false, inst, wf, nf, sums),
+        TestRelease("v2026.12.04.06", true, false, inst, wf, nf, sums),
+    };
+    var c = ReleaseCrawl.Candidates(feed, running, AppFlavor.Framework);
+    Check(string.Join(" ", c.Select(p => p.Tag + (p.IsInstaller ? "/inst" : ""))) ==
+          "v2026.12.04.05 v2026.12.04.03 v2026.12.04.05/inst v2026.12.04.04/inst v2026.12.04.03/inst",
+        "noframework: own flavor newest first, then installers newest first: " + string.Join(" ", c.Select(p => p.Tag + (p.IsInstaller ? "/inst" : ""))));
+    Check(ReleaseCrawl.Pick(feed, running, AppFlavor.Framework)!.Tag == "v2026.12.04.05", "Pick is the first candidate");
 
-    Check(ReleaseCrawl.PickNewerInstaller(new[]
-    {
-        TestRelease("v2026.12.04.02", false, false, inst, sums),
-    }, self, new Version(2026, 12, 4, 2)) == null,
-        "does not pick an installer that would downgrade the installed app");
+    // The newest release is broken for this flavor: the next candidate is the older still-newer release.
+    var skips = new UpdateSkipList();
+    skips.Add(UpdateSkipList.AssetKey("v2026.12.04.05", nf, 0), "SHA256 mismatch");
+    c = ReleaseCrawl.Candidates(feed, running, AppFlavor.Framework, null, skips.Skips);
+    Check(c[0].Tag == "v2026.12.04.03" && !c[0].IsInstaller, "broken newest flavor asset falls back to the older still-newer release");
+    // Every flavor asset broken: the installer comes next, and an installer with nothing to install is skipped too.
+    skips.Add(UpdateSkipList.AssetKey("v2026.12.04.03", nf, 0), "404");
+    skips.Add(UpdateSkipList.NothingToInstallKey("v2026.12.04.05"), "nothing to install");
+    c = ReleaseCrawl.Candidates(feed, running, AppFlavor.Framework, null, skips.Skips);
+    Check(c.Count == 2 && c[0].IsInstaller && c[0].Tag == "v2026.12.04.04", "then the installer of the newest release not known to have nothing to install");
+    Check(ReleaseCrawl.Candidates(feed, new Version(2026, 12, 4, 5), AppFlavor.Framework).Count == 0, "nothing at or below the running version");
+    c = ReleaseCrawl.Candidates(feed, running, AppFlavor.SelfContained, new Version(2026, 12, 4, 4));
+    Check(c.All(p => p.Version >= new Version(2026, 12, 4, 4)), "never below a required version");
+}
 
-    Check(ReleaseCrawl.PickNewerInstaller(new[]
+static void UpdateSkipListRules()
+{
+    var rel = TestReleaseIds("v2026.12.04.05", ("SteamLZXTray-noframework.exe", 111), ("SteamLZXTray.exe", 222), ("SHA256SUMS.txt", 333));
+    var running = new Version(2026, 12, 4, 4);
+    var picks = ReleaseCrawl.Candidates(new[] { rel }, running, AppFlavor.Framework);
+    Check(picks.Count == 2 && picks[0].AssetId == 111 && picks[1].AssetId == 222, "candidates carry the asset id");
+
+    var skips = new UpdateSkipList();
+    Check(skips.Add(UpdateSkipList.AssetKey("v2026.12.4.5", "SteamLZXTray-noframework.exe", 111), "bad hash"), "added once");
+    Check(!skips.Add(UpdateSkipList.AssetKey("v2026.12.04.05", "steamlzxtray-noframework.exe", 111), "again"), "keys ignore tag padding and name case");
+    Check(skips.Skips(picks[0]) && !skips.Skips(picks[1]), "the broken flavor asset is skipped, the installer is not");
+
+    var reuploaded = TestReleaseIds("v2026.12.04.05", ("SteamLZXTray-noframework.exe", 999), ("SHA256SUMS.txt", 333));
+    Check(!skips.Skips(ReleaseCrawl.Candidates(new[] { reuploaded }, running, AppFlavor.Framework)[0]), "a re-uploaded asset (new id) is tried again");
+
+    skips.Add(UpdateSkipList.NothingToInstallKey("v2026.12.04.05"), "nothing to install");
+    Check(skips.Skips(picks[1]), "an installer that had nothing to install is not relaunched for the same release");
+    var newer = TestReleaseIds("v2026.12.04.06", ("SteamLZXTray.exe", 444), ("SHA256SUMS.txt", 555));
+    Check(!skips.Skips(ReleaseCrawl.Candidates(new[] { newer }, running, AppFlavor.Framework)[0]), "a newer release's installer is tried");
+
+    string path = Path.Combine(Path.GetTempPath(), "slzx-skip-" + Guid.NewGuid().ToString("N") + ".json");
+    try
     {
-        TestRelease("v2026.12.04.02", true, false, inst, sums),
-        TestRelease("v2026.12.04.03", false, true, inst, sums),
-        TestRelease("v2026.12.04.02", false, false, inst), // no sums
-    }, self, installed) == null, "drafts, prereleases, and installers without SHA256SUMS are skipped");
+        skips.Save(path);
+        var loaded = UpdateSkipList.Load(path);
+        Check(loaded.Entries.Count == 2 && loaded.Skips(picks[0]) && loaded.Skips(picks[1]), "the skip list survives a restart");
+        Check(loaded.PruneAtOrBelow(new Version(2026, 12, 4, 5)) == 2 && loaded.Entries.Count == 0, "entries at or below the running version are dropped");
+        Check(UpdateSkipList.Load(path + ".missing").Entries.Count == 0, "a missing file is an empty list");
+    }
+    finally { foreach (var f in new[] { path, path + ".bak", path + ".tmp" }) try { File.Delete(f); } catch { } }
+}
+
+static void UpdatePathBruteForce()
+{
+    const string inst = "SteamLZXTray.exe", wf = "SteamLZXTray-withframework.exe", nf = "SteamLZXTray-noframework.exe", sums = "SHA256SUMS.txt";
+    var rng = new Random(20261204);
+    int runs = 0;
+    for (int iter = 0; iter < 5000; iter++)
+    {
+        int n = rng.Next(1, 8);
+        var feed = new List<ReleaseAssetList>();
+        var broken = new HashSet<string>();
+        long id = 1;
+        for (int r = 1; r <= n; r++)
+        {
+            var names = new[] { sums, inst, wf, nf }.Where(_ => rng.Next(5) != 0).ToArray();
+            string tag = $"v2026.12.04.{r:00}";
+            var rel = TestReleaseIds(tag, names.Select(x => (x, id++)).ToArray());
+            feed.Add(new ReleaseAssetList
+            {
+                Tag = rel.Tag, Version = rel.Version, AssetNames = rel.AssetNames, AssetUrls = rel.AssetUrls, AssetIds = rel.AssetIds,
+                Draft = rng.Next(12) == 0, Prerelease = rng.Next(12) == 0,
+            });
+            foreach (var x in names) if (rng.Next(6) == 0) broken.Add(tag + "|" + x);
+        }
+        var flavor = rng.Next(2) == 0 ? AppFlavor.Framework : AppFlavor.SelfContained;
+        string want = flavor == AppFlavor.Framework ? nf : wf;
+        bool Usable(ReleaseAssetList r, string name) => !r.Draft && !r.Prerelease && r.Version != null && r.AssetNames.Contains(name)
+            && r.AssetNames.Contains(sums) && !broken.Contains(r.Tag + "|" + name) && !broken.Contains(r.Tag + "|" + sums);
+        var running = new Version(2026, 12, 4, rng.Next(0, n + 1));
+        var skips = new UpdateSkipList();
+        var launched = new HashSet<string>();
+        for (int check = 0; ; check++)
+        {
+            Check(check < 40, "update checks never settle");
+            var cands = ReleaseCrawl.Candidates(feed, running, flavor, null, skips.Skips);
+            ReleasePick? got = null;
+            foreach (var c in cands)
+            {
+                var rel = feed.First(r => r.Tag == c.Tag);
+                if (Usable(rel, c.ExeName)) { got = c; break; }
+                skips.Add(UpdateSkipList.AssetKey(c.Tag, c.ExeName, c.AssetId), "broken"); // 404 or bad hash: remembered
+            }
+            if (got == null) break; // nothing usable this check: waits for a newer release
+            Check(got.Version > running, "never installs at or below the running copy");
+            if (!got.IsInstaller) { running = got.Version; continue; }
+            Check(launched.Add(got.Tag), "an installer that had nothing to install is not relaunched for the same release");
+            // The native installer (tested in C) installs a usable newer build of the kept flavor if one exists, else exits 3.
+            var best = feed.Where(r => r.Version > running && Usable(r, want)).OrderByDescending(r => r.Version).FirstOrDefault();
+            if (best != null) running = best.Version!;
+            else skips.Add(UpdateSkipList.NothingToInstallKey(got.Tag), "nothing to install");
+        }
+        var newestUsable = feed.Where(r => Usable(r, want)).Select(r => r.Version!).DefaultIfEmpty(new Version(0, 0, 0, 0)).Max()!;
+        Check(running >= newestUsable, $"ended at {running} although {newestUsable} is usable");
+        runs++;
+    }
+    Check(runs == 5000, "all runs finished");
+}
+
+static void ReleaseAssetIdsParsed()
+{
+    string json = """
+    [{"tag_name":"v2026.12.04.05","draft":false,"prerelease":false,"author":{"id":1,"name":"x"},
+      "assets":[{"id":832690443,"name":"SHA256SUMS.txt","uploader":{"id":5},"browser_download_url":"https://e/s"},
+                {"id":832690444,"name":"SteamLZXTray-noframework.exe","browser_download_url":"https://e/n"},
+                {"name":"no-id.txt","browser_download_url":"https://e/x"}]}]
+    """;
+    var r = ReleaseCrawl.ParsePage(json).Single();
+    Check(r.AssetIds["SteamLZXTray-noframework.exe"] == 832690444 && r.AssetIds["SHA256SUMS.txt"] == 832690443 && !r.AssetIds.ContainsKey("no-id.txt"),
+        "asset ids are the asset's own id, not a nested uploader id");
+    Check(ReleaseCrawl.Pick(new[] { r }, new Version(2026, 12, 4, 4), AppFlavor.Framework)!.AssetId == 832690444, "the pick carries the id");
+}
+
+static void ResumableDownloadRules()
+{
+    var payload = new byte[600_000];
+    new Random(7).NextBytes(payload);
+    string dir = Path.Combine(Path.GetTempPath(), "slzx-dl-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        Func<int, TimeSpan> fast = _ => TimeSpan.FromMilliseconds(10);
+
+        // 1. The connection drops twice mid-file: the download resumes with Range and the file is complete and exact.
+        using (var srv = new TestFileServer(payload) { DropAfterBytes = n => n <= 2 ? 200_000 : int.MaxValue })
+        {
+            string dest = Path.Combine(dir, "a.exe");
+            bool resumed = ResumableDownload.ToFileAsync(http, srv.Url, dest, "a.1", true, TimeSpan.FromSeconds(5), 5, fast).GetAwaiter().GetResult();
+            Check(resumed && srv.RangeRequests >= 2 && File.ReadAllBytes(dest).AsSpan().SequenceEqual(payload),
+                $"dropped connections resume and complete (requests {srv.Requests}, ranged {srv.RangeRequests})");
+            Check(!File.Exists(Path.Combine(dir, "a.1.part")), "the .part is renamed into place");
+        }
+
+        // 2. A slow link that keeps delivering takes far longer than the silence limit and still completes.
+        using (var srv = new TestFileServer(payload) { TrickleChunk = 30_000, TrickleDelayMs = 60 })
+        {
+            string dest = Path.Combine(dir, "b.exe");
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            ResumableDownload.ToFileAsync(http, srv.Url, dest, "b.1", true, TimeSpan.FromMilliseconds(400), 3, fast).GetAwaiter().GetResult();
+            Check(sw.ElapsedMilliseconds > 800 && File.ReadAllBytes(dest).AsSpan().SequenceEqual(payload),
+                $"no total time limit: {sw.ElapsedMilliseconds} ms with a 400 ms silence limit");
+        }
+
+        // 3. A leftover .part from an earlier check is continued, not restarted.
+        using (var srv = new TestFileServer(payload))
+        {
+            string dest = Path.Combine(dir, "c.exe");
+            File.WriteAllBytes(Path.Combine(dir, "c.1.part"), payload.AsSpan(0, 250_000).ToArray());
+            bool resumed = ResumableDownload.ToFileAsync(http, srv.Url, dest, "c.1", true, TimeSpan.FromSeconds(5), 3, fast).GetAwaiter().GetResult();
+            Check(resumed && srv.RangeRequests == 1 && srv.Requests == 1 && File.ReadAllBytes(dest).AsSpan().SequenceEqual(payload),
+                "a leftover .part continues with one Range request");
+        }
+
+        // 4. Non-resumable files (SHA256SUMS) ignore a leftover .part.
+        using (var srv = new TestFileServer(payload))
+        {
+            string dest = Path.Combine(dir, "d.txt");
+            File.WriteAllBytes(Path.Combine(dir, "d.part"), new byte[] { 1, 2, 3 });
+            bool resumed = ResumableDownload.ToFileAsync(http, srv.Url, dest, "d", false, TimeSpan.FromSeconds(5), 3, fast).GetAwaiter().GetResult();
+            Check(!resumed && srv.RangeRequests == 0 && File.ReadAllBytes(dest).AsSpan().SequenceEqual(payload), "non-resumable downloads start fresh");
+        }
+
+        // 5. A 404 is thrown at once with its status (the updater moves to the next candidate and remembers it).
+        using (var srv404 = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+        {
+            srv404.Start();
+            int port = ((System.Net.IPEndPoint)srv404.LocalEndpoint).Port;
+            _ = Task.Run(async () =>
+            {
+                using var cl = await srv404.AcceptTcpClientAsync();
+                var st = cl.GetStream();
+                var rd = new StreamReader(st, System.Text.Encoding.ASCII, false, 1024, leaveOpen: true);
+                while (!string.IsNullOrEmpty(await rd.ReadLineAsync())) { }
+                await st.WriteAsync(System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+            });
+            System.Net.HttpStatusCode? status = null;
+            try { ResumableDownload.ToFileAsync(http, $"http://127.0.0.1:{port}/x", Path.Combine(dir, "e.exe"), "e", true, TimeSpan.FromSeconds(5), 3, fast).GetAwaiter().GetResult(); }
+            catch (HttpRequestException ex) { status = ex.StatusCode; }
+            Check(status == System.Net.HttpStatusCode.NotFound, "404 surfaces as HttpRequestException(NotFound): " + status);
+        }
+
+        // 6. A server that never sends anything gives up after the stalled attempts with a TimeoutException (retried later).
+        using (var mute = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+        {
+            mute.Start();
+            int port = ((System.Net.IPEndPoint)mute.LocalEndpoint).Port;
+            var held = new List<System.Net.Sockets.TcpClient>();
+            _ = Task.Run(async () => { while (true) { try { held.Add(await mute.AcceptTcpClientAsync()); } catch { return; } } });
+            Exception? err = null;
+            try { ResumableDownload.ToFileAsync(http, $"http://127.0.0.1:{port}/x", Path.Combine(dir, "f.exe"), "f", true, TimeSpan.FromMilliseconds(200), 3, fast).GetAwaiter().GetResult(); }
+            catch (Exception ex) { err = ex; }
+            Check(err is TimeoutException, "silence gives up with TimeoutException: " + err?.GetType().Name);
+            foreach (var c in held) c.Dispose();
+        }
+    }
+    finally { try { Directory.Delete(dir, true); } catch { } }
 }
 
 
@@ -1755,4 +1971,65 @@ sealed class FakeUpdateHost : IUpdateHost
     public Task WaitUntilHeldAsync(CancellationToken ct) { Add("wait-held"); return Held.Task.WaitAsync(ct); }
     public void EndHold(string reason) => Add("end-hold");
     public void SaveState() => Add("save");
+}
+
+/// <summary>A tiny HTTP server for download tests: serves one payload, honors Range, and can drop or trickle.</summary>
+sealed class TestFileServer : IDisposable
+{
+    readonly System.Net.Sockets.TcpListener _listener = new(System.Net.IPAddress.Loopback, 0);
+    readonly byte[] _payload;
+    public int Requests, RangeRequests;
+    public Func<int, int>? DropAfterBytes;   // request number -> bytes to send before closing (null = all)
+    public int TrickleChunk, TrickleDelayMs; // send slowly in chunks
+    public string Url => $"http://127.0.0.1:{((System.Net.IPEndPoint)_listener.LocalEndpoint).Port}/file";
+
+    public TestFileServer(byte[] payload)
+    {
+        _payload = payload;
+        _listener.Start();
+        _ = Task.Run(Loop);
+    }
+
+    async Task Loop()
+    {
+        while (true)
+        {
+            System.Net.Sockets.TcpClient client;
+            try { client = await _listener.AcceptTcpClientAsync(); } catch { return; }
+            _ = Task.Run(() => Serve(client));
+        }
+    }
+
+    async Task Serve(System.Net.Sockets.TcpClient client)
+    {
+        using var _ = client;
+        var stream = client.GetStream();
+        var reader = new StreamReader(stream, System.Text.Encoding.ASCII, false, 1024, leaveOpen: true);
+        long from = 0;
+        string? line;
+        while (!string.IsNullOrEmpty(line = await reader.ReadLineAsync()))
+            if (line.StartsWith("Range: bytes=", StringComparison.OrdinalIgnoreCase))
+                from = long.Parse(line["Range: bytes=".Length..].TrimEnd('-').Split('-')[0]);
+        int n = Interlocked.Increment(ref Requests);
+        if (from > 0) Interlocked.Increment(ref RangeRequests);
+        long len = _payload.Length - from;
+        string head = from > 0
+            ? $"HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {from}-{_payload.Length - 1}/{_payload.Length}\r\nConnection: close\r\n\r\n"
+            : $"HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n";
+        await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(head));
+        int limit = DropAfterBytes?.Invoke(n) ?? int.MaxValue;
+        int sent = 0;
+        for (long pos = from; pos < _payload.Length && sent < limit; )
+        {
+            int chunk = (int)Math.Min(TrickleChunk > 0 ? TrickleChunk : 65536, Math.Min(_payload.Length - pos, limit - sent));
+            await stream.WriteAsync(_payload.AsMemory((int)pos, chunk));
+            await stream.FlushAsync();
+            pos += chunk;
+            sent += chunk;
+            if (TrickleDelayMs > 0) await Task.Delay(TrickleDelayMs);
+        }
+        if (sent < len) client.Client.LingerState = new System.Net.Sockets.LingerOption(true, 0); // abort: connection reset
+    }
+
+    public void Dispose() => _listener.Stop();
 }

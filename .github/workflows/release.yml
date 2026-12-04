@@ -23,6 +23,12 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Tests
+        shell: pwsh
+        run: |
+          dotnet run --project tests/SteamLZXTray.Tests/SteamLZXTray.Tests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "tests failed ($LASTEXITCODE)" }
+
       - name: Determine version
         id: ver
         shell: pwsh
@@ -121,7 +127,7 @@ jobs:
             Write-Host "Release $tag already exists; leaving it as-is."
             exit 0
           }
-          $notes = "Steam LZX Tray $v`n`nWindows 10/11 x64, unsigned.`n`n- SteamLZXTray.exe — native installer (nothing needed but Windows). A status window shows each step and closes when the handoff is done. It detects the .NET 8 Desktop Runtime, downloads the lite or full app, verifies it, and installs it. Use this if you are not sure which build you need. Older self-contained copies that look up SteamLZXTray.exe as their update also get this installer.`n- SteamLZXTray-withframework.exe — self-contained app (the .NET 8 runtime is bundled; nothing else to install).`n- SteamLZXTray-noframework.exe — smaller app that uses the .NET 8 Desktop Runtime already on the PC (Windows Desktop Runtime x64, from https://dot.net/v8).`n`nCurrent app builds auto-update directly to their own flavor's file (they list releases and crawl to an older still-newer one if the latest is missing it). They only fall back to the installer if no newer release has that flavor's file. To switch flavors, run the other exe yourself (same version or newer). An older copy is never installed over a newer one.`n`nRun an app exe or the installer once: it installs to %LOCALAPPDATA%\Programs\SteamLZXTray and starts in the tray.`n`nVerify with SHA256SUMS.txt."
+          $notes = "Steam LZX Tray $v`n`nWindows 10/11 x64, unsigned.`n`n- SteamLZXTray.exe — native installer (nothing needed but Windows). A status window shows each step and closes when the handoff is done. It detects the .NET 8 Desktop Runtime, downloads the lite or full app, verifies it, and installs it. Use this if you are not sure which build you need. Older self-contained copies that look up SteamLZXTray.exe as their update also get this installer.`n- SteamLZXTray-withframework.exe — self-contained app (the .NET 8 runtime is bundled; nothing else to install).`n- SteamLZXTray-noframework.exe — smaller app that uses the .NET 8 Desktop Runtime already on the PC (Windows Desktop Runtime x64, from https://dot.net/v8).`n`nCurrent app builds auto-update directly to their own flavor's file (they list releases and crawl to an older still-newer one if the latest is missing it). A missing or broken file falls back to the next still-newer release, then to the installer. To switch flavors, run the other exe yourself (same version or newer). An older copy is never installed over a newer one.`n`nRun an app exe or the installer once: it installs to %LOCALAPPDATA%\Programs\SteamLZXTray and starts in the tray.`n`nVerify with SHA256SUMS.txt."
           gh release create "$tag" `
             dist-release/SteamLZXTray.exe `
             dist-release/SteamLZXTray-withframework.exe `

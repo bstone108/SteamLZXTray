@@ -4,10 +4,12 @@
  * choices. On success the window closes itself. Errors are shown in the window
  * and a message box. Logs append to the app's usual log file.
  *
- * This exe is never the installed app. It detects the .NET 8 Desktop Runtime
- * (x64), downloads SteamLZXTray-noframework.exe (lite) or
- * SteamLZXTray-withframework.exe (full) from the same GitHub release (crawling
- * older still-eligible releases if that asset is missing), verifies SHA256SUMS,
+ * This exe is never the installed app. It keeps the installed copy's flavor
+ * (or, for a fresh install, detects the .NET 8 Desktop Runtime x64) and
+ * downloads SteamLZXTray-noframework.exe (lite) or
+ * SteamLZXTray-withframework.exe (full) from the same GitHub release. A missing
+ * or broken file falls through to the next candidate (other still-newer
+ * releases, then a newer installer; see release_logic.c). It verifies SHA256SUMS
  * and either offers the real exe to a running copy through the existing
  * handoff (STAGED) or, when launched with --update / with nothing to hand off
  * to, stops the running install, copies the real exe into place, and starts it.
@@ -19,7 +21,7 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <tlhelp32.h>
-#include "../src/asset-names.h"
+#include "release_logic.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,27 +38,10 @@
 
 #define EXIT_EVENT   L"Local\\SteamLZXTray.Exit.v1"
 #define SHOW_EVENT   L"Local\\SteamLZXTray.ShowWindow.v1"
-#ifndef SLZX_InstallerExe
-#error "src/asset-names.h is missing; generate it from src/AssetNames.txt"
-#endif
-#define INSTALLER    SLZX_InstallerExe
-#define WITH_EXE     SLZX_WithFrameworkExe
-#define NO_EXE       SLZX_FrameworkExe
-#define SUMS_NAME    SLZX_SumsName
 #define API_URL      L"https://api.github.com/repos/bstone108/SteamLZXTray/releases?per_page=100"
 #define WM_APP_STATUS (WM_APP + 1)
 #define WM_APP_DONE   (WM_APP + 2)
 #define WM_APP_FAIL   (WM_APP + 3)
-
-typedef struct { int n[4]; int ok; } ver_t;
-typedef struct {
-    char tag[64];
-    ver_t ver;
-    int draft, pre;
-    char names[16][128];
-    char urls[16][1024];
-    int nassets;
-} release_t;
 
 static HINSTANCE g_inst;
 static HWND g_hwnd, g_status;
@@ -134,64 +119,11 @@ static int same_path(const wchar_t *a, const wchar_t *b)
     return _wcsicmp(fa, fb) == 0;
 }
 
-static void format_ver(const ver_t *v, char *out, size_t cap)
-{
-    if (!v || !v->ok) { snprintf(out, cap, "0.0.0.0"); return; }
-    snprintf(out, cap, "%d.%02d.%02d.%02d", v->n[0], v->n[1], v->n[2], v->n[3]);
-}
-
 static void format_ver_w(const ver_t *v, wchar_t *out, size_t cap)
 {
     char t[64];
     format_ver(v, t, sizeof(t));
     MultiByteToWideChar(CP_UTF8, 0, t, -1, out, (int)cap);
-}
-
-static int cmp_ver(const ver_t *a, const ver_t *b)
-{
-    if (!a || !a->ok) return -1;
-    if (!b || !b->ok) return 1;
-    for (int i = 0; i < 4; i++)
-    {
-        if (a->n[i] < b->n[i]) return -1;
-        if (a->n[i] > b->n[i]) return 1;
-    }
-    return 0;
-}
-
-static ver_t parse_ver(const char *s)
-{
-    ver_t v = { {0, 0, 0, 0}, 0 };
-    if (!s) return v;
-    while (*s == ' ' || *s == '\t') s++;
-    if (*s == 'v' || *s == 'V') s++;
-    /* reject - or + prerelease marks */
-    for (const char *q = s; *q; q++)
-        if (*q == '-' || *q == '+') return v;
-    int n[4] = {0}, parts = 0;
-    const char *p = s;
-    for (int i = 0; i < 4; i++)
-    {
-        if (!isdigit((unsigned char)*p)) return v;
-        int x = 0;
-        while (isdigit((unsigned char)*p))
-        {
-            x = x * 10 + (*p - '0');
-            p++;
-        }
-        n[i] = x;
-        parts++;
-        if (i < 3)
-        {
-            if (*p != '.') return v;
-            p++;
-        }
-    }
-    if (*p != 0 && *p != ' ' && *p != '\r' && *p != '\n' && *p != '\t') return v;
-    if (parts != 4) return v;
-    memcpy(v.n, n, sizeof(n));
-    v.ok = 1;
-    return v;
 }
 
 static ver_t file_ver(const wchar_t *path)
@@ -423,59 +355,6 @@ done:
     return ok;
 }
 
-static int hex_eq(const char *a, const char *b)
-{
-    if (!a || !b || strlen(a) != 64 || strlen(b) != 64) return 0;
-    for (int i = 0; i < 64; i++)
-    {
-        char ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'F') ca += 32;
-        if (cb >= 'A' && cb <= 'F') cb += 32;
-        if (ca != cb) return 0;
-    }
-    return 1;
-}
-
-static int hash_of_sums(const char *sums, const char *fileName, char out[65])
-{
-    out[0] = 0;
-    const char *p = sums;
-    while (*p)
-    {
-        const char *eol = p;
-        while (*eol && *eol != '\n' && *eol != '\r') eol++;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p && *p != '#')
-        {
-            char hash[65] = {0}, name[256] = {0};
-            int hi = 0;
-            while (*p && *p != ' ' && *p != '\t' && hi < 64) hash[hi++] = *p++;
-            hash[hi] = 0;
-            while (*p == ' ' || *p == '\t') p++;
-            if (*p == '*') p++;
-            /* take file name after optional path */
-            const char *start = p;
-            while (*p && *p != '\r' && *p != '\n') p++;
-            const char *q = p;
-            while (q > start && q[-1] != '/' && q[-1] != '\\') q--;
-            size_t nl = (size_t)(p - q);
-            if (nl >= sizeof(name)) nl = sizeof(name) - 1;
-            memcpy(name, q, nl);
-            name[nl] = 0;
-            /* trim trailing space */
-            while (nl > 0 && (name[nl - 1] == ' ' || name[nl - 1] == '\t')) name[--nl] = 0;
-            if (hi == 64 && _stricmp(name, fileName) == 0)
-            {
-                memcpy(out, hash, 65);
-                return 1;
-            }
-        }
-        p = eol;
-        while (*p == '\r' || *p == '\n') p++;
-    }
-    return 0;
-}
-
 /* ---------------- HTTP ---------------- */
 
 static wchar_t g_ua[128];
@@ -489,8 +368,9 @@ static void set_ua(void)
     MultiByteToWideChar(CP_UTF8, 0, ua, -1, g_ua, 128);
 }
 
-static int http_get(const wchar_t *url, char **outBody, size_t *outLen, wchar_t *linkHdr, size_t linkCap, const wchar_t *destFile)
+static int http_get(const wchar_t *url, char **outBody, size_t *outLen, wchar_t *linkHdr, size_t linkCap, const wchar_t *destFile, DWORD *statusOut)
 {
+    if (statusOut) *statusOut = 0;
     if (outBody) { *outBody = NULL; }
     if (outLen) *outLen = 0;
     if (linkHdr && linkCap) linkHdr[0] = 0;
@@ -529,6 +409,7 @@ static int http_get(const wchar_t *url, char **outBody, size_t *outLen, wchar_t 
         DWORD status = 0, slen = sizeof(status);
         WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX);
+        if (statusOut) *statusOut = status;
         if (linkHdr && linkCap)
         {
             DWORD ls = (DWORD)((linkCap - 1) * sizeof(wchar_t));
@@ -595,6 +476,8 @@ done_read:
 }
 
 
+/* 1: success. 0: failed after every retry (network trouble; worth trying again later). -1: the server says the file
+ * is gone (404/410); not retried, the caller moves on to the next candidate. */
 static int http_get_retry(const wchar_t *url, char **outBody, size_t *outLen, wchar_t *linkHdr, size_t linkCap, const wchar_t *destFile)
 {
     DWORD delay = 500;
@@ -609,360 +492,18 @@ static int http_get_retry(const wchar_t *url, char **outBody, size_t *outLen, wc
             if (delay < 30000) delay *= 2;
         }
         if (outBody) *outBody = NULL;
-        if (http_get(url, outBody, outLen, linkHdr, linkCap, destFile)) return 1;
+        DWORD status = 0;
+        if (http_get(url, outBody, outLen, linkHdr, linkCap, destFile, &status)) return 1;
         if (outBody && *outBody) { free(*outBody); *outBody = NULL; }
         if (destFile) DeleteFileW(destFile);
+        if (status == 404 || status == 410) return -1;
     }
     return 0;
 }
 
-static int next_page_url(const wchar_t *link, wchar_t *out, size_t cap)
-{
-    out[0] = 0;
-    if (!link || !link[0]) return 0;
-    /* char version for simpler parse */
-    char a[4096];
-    WideCharToMultiByte(CP_UTF8, 0, link, -1, a, (int)sizeof(a), NULL, NULL);
-    const char *p = a;
-    while (*p)
-    {
-        const char *comma = strchr(p, ',');
-        size_t n = comma ? (size_t)(comma - p) : strlen(p);
-        char part[2048];
-        if (n >= sizeof(part)) n = sizeof(part) - 1;
-        memcpy(part, p, n);
-        part[n] = 0;
-        if (strstr(part, "rel=\"next\"") || strstr(part, "rel=next") || strstr(part, "rel='next'"))
-        {
-            const char *lt = strchr(part, '<'), *gt = lt ? strchr(lt, '>') : NULL;
-            if (lt && gt && gt > lt + 1)
-            {
-                char url[1024];
-                size_t ul = (size_t)(gt - lt - 1);
-                if (ul >= sizeof(url)) ul = sizeof(url) - 1;
-                memcpy(url, lt + 1, ul);
-                url[ul] = 0;
-                MultiByteToWideChar(CP_UTF8, 0, url, -1, out, (int)cap);
-                return 1;
-            }
-        }
-        p = comma ? comma + 1 : p + n;
-    }
-    return 0;
-}
+/* ---------------- processes, releases ---------------- */
 
-/* ---------------- JSON releases ---------------- */
-
-static const char *skip_ws(const char *p)
-{
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    return p;
-}
-
-static const char *skip_value(const char *p);
-
-static const char *skip_string(const char *p)
-{
-    if (*p != '"') return p;
-    p++;
-    while (*p && *p != '"')
-    {
-        if (*p == '\\' && p[1]) p += 2;
-        else p++;
-    }
-    if (*p == '"') p++;
-    return p;
-}
-
-static const char *skip_value(const char *p)
-{
-    p = skip_ws(p);
-    if (*p == '"') return skip_string(p);
-    if (*p == '{')
-    {
-        int d = 1; p++;
-        while (*p && d)
-        {
-            if (*p == '"') { p = skip_string(p); continue; }
-            if (*p == '{') d++;
-            else if (*p == '}') d--;
-            p++;
-        }
-        return p;
-    }
-    if (*p == '[')
-    {
-        int d = 1; p++;
-        while (*p && d)
-        {
-            if (*p == '"') { p = skip_string(p); continue; }
-            if (*p == '[') d++;
-            else if (*p == ']') d--;
-            p++;
-        }
-        return p;
-    }
-    if (*p == 't' || *p == 'f' || *p == 'n' || *p == '-' || isdigit((unsigned char)*p))
-    {
-        while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') p++;
-    }
-    return p;
-}
-
-static int parse_json_string(const char **pp, char *out, size_t cap)
-{
-    const char *p = skip_ws(*pp);
-    if (*p != '"') return 0;
-    p++;
-    size_t n = 0;
-    while (*p && *p != '"')
-    {
-        char c;
-        if (*p == '\\' && p[1])
-        {
-            p++;
-            switch (*p)
-            {
-            case 'n': c = '\n'; p++; break;
-            case 'r': c = '\r'; p++; break;
-            case 't': c = '\t'; p++; break;
-            case 'u':
-                p++;
-                for (int i = 0; i < 4 && *p; i++) p++;
-                c = '?';
-                break;
-            default: c = *p++; break;
-            }
-        }
-        else c = *p++;
-        if (n + 1 < cap) out[n++] = c;
-    }
-    if (*p != '"') return 0;
-    out[n] = 0;
-    *pp = p + 1;
-    return 1;
-}
-
-static int json_find_key(const char *obj, const char *key, const char **val)
-{
-    const char *p = skip_ws(obj);
-    if (*p != '{') return 0;
-    p++;
-    while (*p && *p != '}')
-    {
-        p = skip_ws(p);
-        char name[128];
-        if (!parse_json_string(&p, name, sizeof(name))) return 0;
-        p = skip_ws(p);
-        if (*p != ':') return 0;
-        p++;
-        p = skip_ws(p);
-        if (strcmp(name, key) == 0)
-        {
-            *val = p;
-            return 1;
-        }
-        p = skip_value(p);
-        p = skip_ws(p);
-        if (*p == ',') p++;
-    }
-    return 0;
-}
-
-static int json_bool_at(const char *p)
-{
-    p = skip_ws(p);
-    return p[0] == 't' && p[1] == 'r' && p[2] == 'u' && p[3] == 'e';
-}
-
-static int parse_release_obj(const char *obj, release_t *r)
-{
-    memset(r, 0, sizeof(*r));
-    const char *v;
-    if (json_find_key(obj, "tag_name", &v))
-    {
-        const char *p = v;
-        parse_json_string(&p, r->tag, sizeof(r->tag));
-        r->ver = parse_ver(r->tag);
-    }
-    if (json_find_key(obj, "draft", &v)) r->draft = json_bool_at(v);
-    if (json_find_key(obj, "prerelease", &v)) r->pre = json_bool_at(v);
-    if (json_find_key(obj, "assets", &v))
-    {
-        const char *p = skip_ws(v);
-        if (*p != '[') return r->ver.ok;
-        p++;
-        while (*p)
-        {
-            p = skip_ws(p);
-            if (*p == ']') break;
-            if (*p == '{')
-            {
-                const char *start = p;
-                p = skip_value(p);
-                char name[128] = {0}, url[1024] = {0};
-                const char *av;
-                if (json_find_key(start, "name", &av))
-                {
-                    const char *q = av;
-                    parse_json_string(&q, name, sizeof(name));
-                }
-                if (json_find_key(start, "browser_download_url", &av))
-                {
-                    const char *q = av;
-                    parse_json_string(&q, url, sizeof(url));
-                }
-                if (name[0] && r->nassets < 16)
-                {
-                    strncpy(r->names[r->nassets], name, 127);
-                    strncpy(r->urls[r->nassets], url, 1023);
-                    r->nassets++;
-                }
-                p = skip_ws(p);
-                if (*p == ',') p++;
-            }
-            else break;
-        }
-    }
-    return r->tag[0] != 0;
-}
-
-static int parse_page(const char *json, release_t **list, int *count, int *cap)
-{
-    const char *p = skip_ws(json);
-    if (*p != '[') return 0;
-    p++;
-    while (*p)
-    {
-        p = skip_ws(p);
-        if (*p == ']') break;
-        if (*p == '{')
-        {
-            const char *start = p;
-            p = skip_value(p);
-            release_t r;
-            if (parse_release_obj(start, &r))
-            {
-                if (*count >= *cap)
-                {
-                    int nc = *cap ? *cap * 2 : 16;
-                    release_t *nb = (release_t *)realloc(*list, (size_t)nc * sizeof(release_t));
-                    if (!nb) return 0;
-                    *list = nb;
-                    *cap = nc;
-                }
-                (*list)[(*count)++] = r;
-            }
-            p = skip_ws(p);
-            if (*p == ',') p++;
-        }
-        else break;
-    }
-    return 1;
-}
-
-static int asset_url(const release_t *r, const char *name, char *url, size_t cap)
-{
-    for (int i = 0; i < r->nassets; i++)
-    {
-        if (_stricmp(r->names[i], name) == 0)
-        {
-            strncpy(url, r->urls[i], cap - 1);
-            url[cap - 1] = 0;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int has_sums(const release_t *r)
-{
-    char u[1024];
-    return asset_url(r, SUMS_NAME, u, sizeof(u));
-}
-
-static const char *pick_flavor_name(const release_t *r, int lite)
-{
-    static const char *lite_names[] = { NO_EXE, NULL };
-    static const char *full_names[] = { WITH_EXE, NULL };
-    const char **want = lite ? lite_names : full_names;
-    for (int w = 0; want[w]; w++)
-        for (int i = 0; i < r->nassets; i++)
-            if (_stricmp(r->names[i], want[w]) == 0) return want[w];
-    return NULL;
-}
-
-/* Prefer this installer's own release's flavor asset; otherwise the newest
- * published release newer than the already-installed copy that has this flavor
- * plus SHA256SUMS. If no flavor asset can be matched, fall back to the newest
- * installer (SteamLZXTray.exe) newer than this one (and newer than the installed
- * app). The caller must refuse to relaunch when that file is the same version
- * or hash as this process. */
-static const release_t *pick_flavor_release(const release_t *list, int n, int lite, const ver_t *installed, const char **exeName)
-{
-    *exeName = NULL;
-    const release_t *same = NULL;
-    const char *sameName = NULL;
-    for (int i = 0; i < n; i++)
-    {
-        const release_t *r = &list[i];
-        if (r->draft || r->pre || !r->ver.ok) continue;
-        if (cmp_ver(&r->ver, &g_selfVer) == 0)
-        {
-            const char *nm = pick_flavor_name(r, lite);
-            if (nm && has_sums(r)) { same = r; sameName = nm; break; }
-        }
-    }
-    if (same)
-    {
-        if (installed && installed->ok && cmp_ver(&same->ver, installed) <= 0) return NULL;
-        *exeName = sameName;
-        return same;
-    }
-    const release_t *best = NULL;
-    const char *bestName = NULL;
-    for (int i = 0; i < n; i++)
-    {
-        const release_t *r = &list[i];
-        if (r->draft || r->pre || !r->ver.ok) continue;
-        if (installed && installed->ok && cmp_ver(&r->ver, installed) <= 0) continue;
-        const char *nm = pick_flavor_name(r, lite);
-        if (!nm || !has_sums(r)) continue;
-        if (!best || cmp_ver(&r->ver, &best->ver) > 0) { best = r; bestName = nm; }
-    }
-    *exeName = bestName;
-    return best;
-}
-
-static const release_t *pick_newer_installer(const release_t *list, int n, const ver_t *installed, const char **exeName)
-{
-    *exeName = NULL;
-    const release_t *best = NULL;
-    for (int i = 0; i < n; i++)
-    {
-        const release_t *r = &list[i];
-        if (r->draft || r->pre || !r->ver.ok) continue;
-        if (cmp_ver(&r->ver, &g_selfVer) <= 0) continue;
-        if (installed && installed->ok && cmp_ver(&r->ver, installed) <= 0) continue;
-        if (!has_sums(r)) continue;
-        char u[1024];
-        if (!asset_url(r, INSTALLER, u, sizeof(u))) continue;
-        if (!best || cmp_ver(&r->ver, &best->ver) > 0) best = r;
-    }
-    if (best) *exeName = INSTALLER;
-    return best;
-}
-
-static const release_t *pick_release(const release_t *list, int n, int lite, const ver_t *installed, const char **exeName, int *installerFallback)
-{
-    *installerFallback = 0;
-    const release_t *r = pick_flavor_release(list, n, lite, installed, exeName);
-    if (r && *exeName) return r;
-    r = pick_newer_installer(list, n, installed, exeName);
-    if (r && *exeName) { *installerFallback = 1; return r; }
-    return NULL;
-}
-
+/* Starts another installer. With wait, returns its exit code; without, 0 once started. -1 if it could not start. */
 static int launch_other_installer(const wchar_t *path, int updateFlag, int wait)
 {
     wchar_t dir[MAX_PATH];
@@ -983,18 +524,16 @@ static int launch_other_installer(const wchar_t *path, int updateFlag, int wait)
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     if (!CreateProcessW(path, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi))
-        return 0;
-    int ok = 1;
+        return -1;
+    DWORD code = 0;
     if (wait)
     {
         WaitForSingleObject(pi.hProcess, INFINITE);
-        DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
-        ok = (code == 0);
+        if (!GetExitCodeProcess(pi.hProcess, &code)) code = 1;
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return ok;
+    return (int)code;
 }
 
 static int list_releases(release_t **list, int *count)
@@ -1012,14 +551,17 @@ static int list_releases(release_t **list, int *count)
         char *body = NULL;
         size_t len = 0;
         wchar_t link[4096];
-        if (!http_get_retry(url, &body, &len, link, 4096, NULL) || !body)
+        if (http_get_retry(url, &body, &len, link, 4096, NULL) != 1 || !body)
         {
             free(body);
             return 0;
         }
         parse_page(body, list, count, &cap);
         free(body);
-        if (!next_page_url(link, url, 2048)) break;
+        char linkA[4096], nextA[2048];
+        WideCharToMultiByte(CP_UTF8, 0, link, -1, linkA, (int)sizeof(linkA), NULL, NULL);
+        if (!next_page_url_utf8(linkA, nextA, sizeof(nextA))) break;
+        MultiByteToWideChar(CP_UTF8, 0, nextA, -1, url, 2048);
     }
     return 1;
 }
@@ -1382,6 +924,122 @@ static int stage_for_handoff(const wchar_t *payload, const char *hash, const ver
     return 1;
 }
 
+/* Comments field of an exe's version resource (the app stamps "flavor=..." there), as UTF-8; "" if none. */
+static void exe_comments(const wchar_t *path, char *out, size_t cap)
+{
+    out[0] = 0;
+    DWORD h = 0, sz = GetFileVersionInfoSizeW(path, &h);
+    if (!sz) return;
+    void *buf = malloc(sz);
+    if (!buf) return;
+    if (GetFileVersionInfoW(path, 0, sz, buf))
+    {
+        struct { WORD lang, cp; } *tr = NULL;
+        UINT len = 0;
+        wchar_t key[64];
+        wchar_t *val = NULL;
+        UINT vlen = 0;
+        if (VerQueryValueW(buf, L"\\VarFileInfo\\Translation", (void **)&tr, &len) && tr && len >= 4)
+            _snwprintf(key, 64, L"\\StringFileInfo\\%04x%04x\\Comments", tr->lang, tr->cp);
+        else
+            wcscpy(key, L"\\StringFileInfo\\040904b0\\Comments");
+        if (VerQueryValueW(buf, key, (void **)&val, &vlen) && val && vlen)
+            WideCharToMultiByte(CP_UTF8, 0, val, -1, out, (int)cap, NULL, NULL);
+    }
+    free(buf);
+}
+
+/* Which build to install. An installed copy keeps its flavor (a withframework copy stays withframework); the .NET 8
+ * Desktop Runtime check decides only for a fresh install or a copy with no flavor stamp. A noframework copy on a PC
+ * whose runtime is gone gets withframework, since noframework could not start there. */
+static int choose_lite(void)
+{
+    set_status(L"Checking for the .NET 8 Desktop Runtime...");
+    int runtime = has_desktop_runtime_8_x64();
+    int kept = FLAVOR_UNKNOWN;
+    if (g_haveInstalled)
+    {
+        char comments[256];
+        exe_comments(g_installPath, comments, sizeof(comments));
+        kept = flavor_from_stamp(comments);
+    }
+    int lite;
+    if (kept == FLAVOR_FULL) { lite = 0; log_line("installed copy is withframework; keeping that flavor"); }
+    else if (kept == FLAVOR_LITE && runtime) { lite = 1; log_line("installed copy is noframework; keeping that flavor"); }
+    else if (kept == FLAVOR_LITE) { lite = 0; log_line("installed copy is noframework but the Desktop Runtime is missing; using withframework"); }
+    else { lite = runtime; log_line(lite ? "no installed flavor; Desktop Runtime found, using noframework (lite)" : "no installed flavor; Desktop Runtime not found, using withframework (full)"); }
+    set_status(lite ? L"Using the lite build (the .NET 8 Desktop Runtime is installed)." : L"Using the full build (the .NET runtime is included).");
+    return lite;
+}
+
+static char *read_small_file(const wchar_t *path)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    DWORD sz = GetFileSize(h, NULL), rd = 0;
+    char *text = (sz == INVALID_FILE_SIZE || sz > (1u << 20)) ? NULL : (char *)malloc(sz + 1);
+    if (text && ReadFile(h, text, sz, &rd, NULL)) text[rd] = 0;
+    else { free(text); text = NULL; }
+    CloseHandle(h);
+    return text;
+}
+
+/* Download one candidate and its SHA256SUMS.txt into the payload paths and check it. 1: usable. -1: permanently
+ * unusable (gone, hash never matches, no usable version, would downgrade, or the same installer as this one); the
+ * caller moves on. 0: network trouble after all retries. */
+static int fetch_candidate(const candidate_t *c, const wchar_t *payload, const wchar_t *sumsPath, char actual[65], ver_t *payloadVer)
+{
+    char exeUrl[1024], sumsUrl[1024];
+    wchar_t wurl[2048];
+    char m[256];
+    if (!asset_url(c->rel, c->exe, exeUrl, sizeof(exeUrl)) || !asset_url(c->rel, SUMS_NAME, sumsUrl, sizeof(sumsUrl))) return -1;
+    int verified = 0, network = 0;
+    for (int attempt = 1; attempt <= 5 && !verified; attempt++)
+    {
+        if (attempt > 1)
+        {
+            snprintf(m, sizeof(m), "%s from %s did not verify; retrying (%d/5)", c->exe, c->rel->tag, attempt);
+            log_line(m);
+        }
+        utf8_to_wide(exeUrl, wurl, 2048);
+        int r = http_get_retry(wurl, NULL, NULL, NULL, 0, payload);
+        if (r < 0) { snprintf(m, sizeof(m), "%s is missing from %s (404); skipping it", c->exe, c->rel->tag); log_line(m); return -1; }
+        if (r == 0) { network = 1; break; }
+        utf8_to_wide(sumsUrl, wurl, 2048);
+        r = http_get_retry(wurl, NULL, NULL, NULL, 0, sumsPath);
+        if (r < 0) { snprintf(m, sizeof(m), "SHA256SUMS.txt is missing from %s (404); skipping it", c->rel->tag); log_line(m); return -1; }
+        if (r == 0) { network = 1; break; }
+        set_status(L"Verifying the download...");
+        char *sums = read_small_file(sumsPath);
+        char expect[65];
+        int listed = sums && hash_of_sums(sums, c->exe, expect);
+        free(sums);
+        if (listed && sha256_file(payload, actual) && hex_eq(actual, expect)) verified = 1;
+    }
+    if (network) return 0;
+    if (!verified) { snprintf(m, sizeof(m), "%s from %s never matched SHA256SUMS.txt; skipping it", c->exe, c->rel->tag); log_line(m); return -1; }
+
+    *payloadVer = file_ver(payload);
+    if (!payloadVer->ok) { snprintf(m, sizeof(m), "%s from %s has no usable version resource; skipping it", c->exe, c->rel->tag); log_line(m); return -1; }
+    if (g_haveInstalled && cmp_ver(payloadVer, &g_installedVer) < 0)
+    {
+        snprintf(m, sizeof(m), "%s from %s is older than the installed copy; skipping it", c->exe, c->rel->tag);
+        log_line(m);
+        return -1;
+    }
+    if (c->installer)
+    {
+        char selfHash[65];
+        if (!sha256_file(g_selfPath, selfHash) || hex_eq(actual, selfHash) || cmp_ver(payloadVer, &g_selfVer) <= 0)
+        {
+            snprintf(m, sizeof(m), "installer from %s is not newer than this one; skipping it", c->rel->tag);
+            log_line(m);
+            return -1;
+        }
+    }
+    return 1;
+}
+
 static DWORD WINAPI worker(LPVOID unused)
 {
     (void)unused;
@@ -1408,12 +1066,7 @@ static DWORD WINAPI worker(LPVOID unused)
         return 0;
     }
 
-    set_status(L"Checking for the .NET 8 Desktop Runtime...");
-    int lite = has_desktop_runtime_8_x64();
-    set_status(lite
-        ? L"Desktop Runtime found. Downloading the lite build..."
-        : L"Desktop Runtime not found. Downloading the full build...");
-    log_line(lite ? "using noframework (lite) build" : "using withframework (full) build");
+    int lite = choose_lite();
 
     release_t *rels = NULL;
     int nrel = 0;
@@ -1424,126 +1077,65 @@ static DWORD WINAPI worker(LPVOID unused)
         return 1;
     }
 
+    /* Never pick anything at or below the installed copy (during --update it is older and waiting). */
     const ver_t *floor = (g_haveInstalled && g_installedVer.ok) ? &g_installedVer : NULL;
-    /* During --update the running copy is older and waiting; still never pick <= installed. */
-    const char *exeName = NULL;
-    int installerFallback = 0;
-    const release_t *rel = pick_release(rels, nrel, lite, floor, &exeName, &installerFallback);
-    if (!rel || !exeName)
-    {
-        free(rels);
-        fail(L"No release has the required app build, and no newer installer is available. Nothing was installed.");
-        return 1;
-    }
+    candidate_t cands[64];
+    int ncand = build_candidates(rels, nrel, &g_selfVer, floor, lite, cands, 64);
 
-    char exeUrl[1024], sumsUrl[1024];
-    if (!asset_url(rel, exeName, exeUrl, sizeof(exeUrl)) || !asset_url(rel, SUMS_NAME, sumsUrl, sizeof(sumsUrl)))
-    {
-        free(rels);
-        fail(L"The chosen release is missing a download URL.");
-        return 1;
-    }
-
-    char pickm[256];
-    snprintf(pickm, sizeof(pickm), "chose %s from %s%s", exeName, rel->tag, installerFallback ? " (installer fallback)" : "");
-    log_line(pickm);
-
-    wchar_t tmpDir[MAX_PATH], payload[MAX_PATH], sumsPath[MAX_PATH], wurl[2048];
+    wchar_t tmpDir[MAX_PATH], payload[MAX_PATH], sumsPath[MAX_PATH];
     _snwprintf(tmpDir, MAX_PATH, L"%s\\.payload-%u", g_updatesDir, (unsigned)GetCurrentProcessId());
     mkdir_p(tmpDir);
     _snwprintf(payload, MAX_PATH, L"%s\\payload.exe", tmpDir);
     _snwprintf(sumsPath, MAX_PATH, L"%s\\SHA256SUMS.txt", tmpDir);
 
-    if (installerFallback)
-        set_status(L"No matching app build on any newer release. Downloading the newest installer...");
-    else
-        set_status(lite ? L"Downloading the lite build..." : L"Downloading the full build...");
-
-    int verified = 0;
-    char expect[65], actual[65];
-    for (int tryDown = 1; tryDown <= 5 && !verified; tryDown++)
+    /* Try each candidate in order; a missing or broken one (404, bad hash, wrong version) is skipped. */
+    const candidate_t *chosen = NULL;
+    int transient = 0;
+    char actual[65];
+    ver_t payloadVer = { {0, 0, 0, 0}, 0 };
+    for (int i = 0; i < ncand && !chosen; i++)
     {
-        if (tryDown > 1)
-        {
-            char m[128];
-            snprintf(m, sizeof(m), "download did not verify; retrying (%d/5)", tryDown);
-            log_line(m);
-            set_status(L"Verification failed. Retrying the download...");
-        }
-        utf8_to_wide(exeUrl, wurl, 2048);
-        if (!http_get_retry(wurl, NULL, NULL, NULL, 0, payload))
-            continue;
-        utf8_to_wide(sumsUrl, wurl, 2048);
-        if (!http_get_retry(wurl, NULL, NULL, NULL, 0, sumsPath))
-            continue;
-
-        set_status(L"Verifying the download...");
-        HANDLE sh = CreateFileW(sumsPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (sh == INVALID_HANDLE_VALUE) continue;
-        DWORD ssz = GetFileSize(sh, NULL);
-        char *sumsText = (char *)malloc((ssz == INVALID_FILE_SIZE ? 0 : ssz) + 1);
-        DWORD rd = 0;
-        if (!sumsText || !ReadFile(sh, sumsText, ssz, &rd, NULL))
-        {
-            CloseHandle(sh);
-            free(sumsText);
-            continue;
-        }
-        sumsText[rd] = 0;
-        CloseHandle(sh);
-        if (!hash_of_sums(sumsText, exeName, expect))
-        {
-            free(sumsText);
-            continue;
-        }
-        free(sumsText);
-        if (sha256_file(payload, actual) && hex_eq(actual, expect))
-            verified = 1;
+        const candidate_t *c = &cands[i];
+        char m[256];
+        snprintf(m, sizeof(m), "trying %s from %s%s", c->exe, c->rel->tag, c->installer ? " (installer fallback)" : "");
+        log_line(m);
+        set_status(c->installer ? L"No usable app build on a newer release. Downloading a newer installer..."
+                                : (lite ? L"Downloading the lite build..." : L"Downloading the full build..."));
+        int r = fetch_candidate(c, payload, sumsPath, actual, &payloadVer);
+        if (r == 1) chosen = c;
+        else if (r == 0) transient = 1;
     }
-    if (!verified)
+    if (!chosen)
     {
         free(rels);
-        fail(L"The download could not be verified against SHA256SUMS.txt. Nothing was installed.");
-        return 1;
+        if (transient)
+        {
+            fail(L"Could not download a verified build (network trouble). Nothing was installed. Try again later.");
+            return 1;
+        }
+        fail(L"No release has a usable app build for this copy, and no newer installer is available. Nothing was installed.");
+        return EXIT_NOTHING_TO_INSTALL;
     }
     log_line("download verified");
 
-    ver_t payloadVer = file_ver(payload);
-    if (!payloadVer.ok)
+    if (chosen->installer)
     {
-        free(rels);
-        fail(L"The downloaded file has no usable version resource. Nothing was installed.");
-        return 1;
-    }
-    if (g_haveInstalled && cmp_ver(&payloadVer, &g_installedVer) < 0)
-    {
-        free(rels);
-        fail(L"The downloaded build is older than the one already installed. Nothing was changed.");
-        return 1;
-    }
-
-    if (installerFallback)
-    {
-        char selfHash[65];
-        if (!sha256_file(g_selfPath, selfHash) || hex_eq(actual, selfHash) || cmp_ver(&payloadVer, &g_selfVer) <= 0)
-        {
-            free(rels);
-            fail(L"This installer is already the newest, and no release has the required app build. Nothing was installed.");
-            return 1;
-        }
         set_status(L"Starting the newer installer...");
-        if (!launch_other_installer(payload, g_updateFlag, g_updateFlag ? 1 : 0))
+        /* With --update, wait and pass its result on to the app that started us. */
+        int code = launch_other_installer(payload, g_updateFlag, g_updateFlag);
+        free(rels);
+        if (code < 0)
         {
-            free(rels);
             fail(L"The newer installer could not be started. Nothing was installed.");
             if (g_updateFlag && GetFileAttributesW(g_installPath) != INVALID_FILE_ATTRIBUTES)
                 show_running();
             return 1;
         }
-        log_line("handed off to a newer installer");
-        free(rels);
+        char m[128];
+        snprintf(m, sizeof(m), "handed off to a newer installer (exit %d)", code);
+        log_line(m);
         if (g_hwnd) PostMessageW(g_hwnd, WM_APP_DONE, 0, 0);
-        return 0;
+        return (DWORD)code;
     }
 
         /* Manual launch with a running copy that speaks the link: stage the REAL exe

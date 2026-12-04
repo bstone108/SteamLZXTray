@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Net.Http.Headers;
@@ -27,6 +28,11 @@ internal sealed class Updater : IDisposable
     private static readonly TimeSpan RetryAfterFailedLaunch = TimeSpan.FromMinutes(30);
     /// <summary>Launches of one staged update before it is discarded (the next check downloads it again).</summary>
     private const int MaxLaunchAttempts = 3;
+    private static readonly TimeSpan ListTimeout = TimeSpan.FromSeconds(60);
+    /// <summary>A download that receives nothing for this long is retried (resuming); see <see cref="ResumableDownload"/>.</summary>
+    private static readonly TimeSpan StallTimeout = TimeSpan.FromMinutes(2);
+    private const int MaxStalledAttempts = 5;
+    private static readonly object SkipLock = new();
     /// <summary>In a staged update folder: the handoff was committed; holds the launch attempt count.</summary>
     public const string HandoffMarker = "handoff.pending";
 
@@ -199,7 +205,8 @@ internal sealed class Updater : IDisposable
             string? listUrl = ReleasesUrl;
             while (listUrl != null)
             {
-                using var resp = await http.GetAsync(listUrl);
+                using var listTimeout = new CancellationTokenSource(ListTimeout);
+                using var resp = await http.GetAsync(listUrl, listTimeout.Token);
                 if (listed.Count == 0 && resp.StatusCode == System.Net.HttpStatusCode.NotFound)
                 { SetResult("no published release yet"); return null; }
                 if (!resp.IsSuccessStatusCode)
@@ -209,34 +216,50 @@ internal sealed class Updater : IDisposable
             }
 
             var local = RunningVersion;
-            var pick = ReleaseCrawl.Pick(listed, local, AppInfo.Flavor, RequiredVersion);
-            if (pick == null)
+            var skips = LoadSkips(local);
+            var candidates = ReleaseCrawl.Candidates(listed, local, AppInfo.Flavor, RequiredVersion, skips.Skips);
+            if (candidates.Count == 0)
             {
                 bool anyPublished = listed.Exists(r => !r.Draft && !r.Prerelease && r.Version != null);
                 if (!anyPublished) { SetResult("no published release yet"); return null; }
                 bool anyNewer = listed.Exists(r => !r.Draft && !r.Prerelease && r.Version is Version v && v > local);
                 if (!anyNewer) { SetResult($"up to date ({AppInfo.Version})"); CleanupLeftovers(); return null; }
                 string wanted = string.Join(" or ", Flavors.ReleaseExeNames(AppInfo.Flavor));
-                if (RequiredVersion is Version need)
+                bool skipped = ReleaseCrawl.Candidates(listed, local, AppInfo.Flavor, RequiredVersion).Count > 0;
+                if (skipped)
+                    SetResult("newer release(s) exist, but their files are known to be broken or their installer has nothing for this copy; waiting for a newer release");
+                else if (RequiredVersion is Version need)
                     SetResult($"no release at least {Versions.Format(need)} has {wanted} or the installer / SHA256SUMS; not installing");
                 else
                     SetResult($"newer release(s) exist but none include {wanted} or the installer / SHA256SUMS; skipped");
                 return null;
             }
 
-            string tag = pick.Tag;
-            if (Flavors.IsInstallerAsset(pick.ExeName))
-                Log.Write($"Update: no {string.Join(" or ", Flavors.ReleaseExeNames(AppInfo.Flavor))} on any newer release; falling back to the installer on {tag}.");
             if (!(_host.AutoInstallAllowed || forceInstall))
             {
-                SetResult($"update available: {tag} (automatic install is off)");
-                UpdateAvailable?.Invoke(tag);
-                return tag;
+                string available = candidates[0].Tag;
+                SetResult($"update available: {available} (automatic install is off)");
+                UpdateAvailable?.Invoke(available);
+                return available;
             }
 
-            var staged = await DownloadAndVerify(http, tag, pick.ExeName, pick.ExeUrl, pick.SumsUrl);
-            if (staged != null) OfferHandoff(staged, skipWindowWait: forceInstall || RequiredVersion != null);
-            return tag;
+            // Best first; a missing, broken or unreachable candidate falls through to the next one (an older still-newer
+            // release, then the installer), so one bad release can't stall updates.
+            foreach (var pick in candidates)
+            {
+                if (pick.IsInstaller)
+                    Log.Write($"Update: no usable {string.Join(" or ", Flavors.ReleaseExeNames(AppInfo.Flavor))} on a newer release; falling back to the installer on {pick.Tag}.");
+                var fetched = await DownloadAndVerify(http, pick);
+                if (fetched.Staged != null)
+                {
+                    OfferHandoff(fetched.Staged, skipWindowWait: forceInstall || RequiredVersion != null);
+                    return pick.Tag;
+                }
+                if (fetched.Permanent) RememberSkip(UpdateSkipList.AssetKey(pick.Tag, pick.ExeName, pick.AssetId), fetched.Why);
+                Log.Write($"Update: {pick.Tag} {pick.ExeName} not usable ({fetched.Why}); trying the next candidate.");
+            }
+            SetResult($"no newer release could be downloaded and verified this time ({candidates.Count} tried); retrying at the next check");
+            return null;
         }
         catch (Exception ex) when (IsNoNetwork(ex))
         {
@@ -252,32 +275,57 @@ internal sealed class Updater : IDisposable
         finally { _busy.Release(); }
     }
 
-    /// <summary>Download (or reuse a previously staged copy) and verify. Null if verification failed.</summary>
-    private async Task<StagedUpdate?> DownloadAndVerify(HttpClient http, string tag, string exeName, string exeUrl, string sumsUrl)
+    /// <summary>Result of fetching one candidate. <see cref="Permanent"/>: the file is gone or never matches its hash.</summary>
+    private sealed record FetchResult(StagedUpdate? Staged, bool Permanent, string Why);
+
+    /// <summary>Download (or reuse a previously staged copy) and verify one candidate.</summary>
+    private async Task<FetchResult> DownloadAndVerify(HttpClient http, ReleasePick pick)
     {
+        string tag = pick.Tag;
         var staged = new StagedUpdate(tag, Path.Combine(UpdatesDir, tag.TrimStart('v', 'V')));
         Directory.CreateDirectory(staged.Dir);
 
         // Reuse a previously staged, already-verified copy when it still matches the local SHA256SUMS.
-        if (TryVerifyStaged(staged.Exe, staged.Sums, out _, out _)) return staged;
+        if (TryVerifyStaged(staged.Exe, staged.Sums, out _, out _)) return new(staged, false, "");
 
-        Log.Write($"Downloading update {tag} ({exeName}) to {staged.Dir}");
-        SetProgress($"downloading {tag}...");
-        await Download(http, sumsUrl, staged.Sums);
-        await Download(http, exeUrl, staged.Exe);
-        SetProgress($"verifying {tag}...");
-        string? expected = Flavors.HashOf(File.ReadAllText(staged.Sums), exeName);
-        string actual = Sha256File(staged.Exe);
-        if (expected != null && expected == actual)
+        Log.Write($"Downloading update {tag} ({pick.ExeName}) to {staged.Dir}");
+        for (int attempt = 1; ; attempt++)
         {
-            // Stage as SteamLZXTray.exe so the installer and later re-verify don't care which asset name was downloaded.
-            File.WriteAllText(staged.Sums, Flavors.LocalSums(actual));
-            return staged;
-        }
+            bool resumed;
+            try
+            {
+                SetProgress($"downloading {tag}...");
+                await Download(http, pick.SumsUrl, staged.Sums, "SHA256SUMS", resumable: false);
+                resumed = await Download(http, pick.ExeUrl, staged.Exe, $"{pick.ExeName}.{pick.AssetId}", resumable: true);
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+            {
+                Discard(staged);
+                return new(null, true, $"HTTP {(int)ex.StatusCode.Value}");
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode status)
+            {
+                return new(null, false, $"HTTP {(int)status}"); // server trouble: try the next candidate, retry this one later
+            }
 
-        Discard(staged);
-        SetResult($"{tag} download FAILED verification (expected {expected ?? "none"} for {exeName}, got {actual}); deleted, not installed");
-        return null;
+            SetProgress($"verifying {tag}...");
+            string? expected = Flavors.HashOf(File.ReadAllText(staged.Sums), pick.ExeName);
+            string actual = Sha256File(staged.Exe);
+            if (expected != null && expected == actual)
+            {
+                // Stage as SteamLZXTray.exe so the installer and later re-verify don't care which asset name was downloaded.
+                File.WriteAllText(staged.Sums, Flavors.LocalSums(actual));
+                return new(staged, false, "");
+            }
+            if (resumed && attempt == 1)
+            {
+                TryDelete(staged.Exe); // a resumed file can be stale; one complete download before calling it broken
+                continue;
+            }
+            Discard(staged);
+            SetResult($"{tag} download FAILED verification (expected {expected ?? "none"} for {pick.ExeName}, got {actual}); deleted, not installed");
+            return new(null, true, $"SHA256 mismatch (expected {expected ?? "no SHA256SUMS line"}, got {actual})");
+        }
     }
 
     /// <summary>
@@ -447,6 +495,10 @@ internal sealed class Updater : IDisposable
             case HandoffOutcome.VerifyFailed:
                 Discard(staged);
                 break;
+            case HandoffOutcome.NothingToInstall:
+                RememberSkip(UpdateSkipList.NothingToInstallKey(staged.Tag), "the installer reported nothing to install for this copy");
+                Discard(staged);
+                break;
             case HandoffOutcome.LaunchFailed:
                 if (ReadAttempts(staged) >= MaxLaunchAttempts)
                 {
@@ -477,8 +529,8 @@ internal sealed class Updater : IDisposable
 
     private static bool Verify(StagedUpdate s) => TryVerifyStaged(s.Exe, s.Sums, out _, out _);
 
-    /// <summary>Starts the staged exe in installer mode. Returns a task that completes when it exits, or null if it didn't start.</summary>
-    private Task? Launch(StagedUpdate s)
+    /// <summary>Starts the staged exe in installer mode. Returns a task with its exit code once it exits, or null if it didn't start.</summary>
+    private Task<int>? Launch(StagedUpdate s)
     {
         try
         {
@@ -487,7 +539,13 @@ internal sealed class Updater : IDisposable
             psi.ArgumentList.Add("--update");
             var p = Process.Start(psi) ?? throw new InvalidOperationException("Process.Start returned null");
             Log.Write($"Update {s.Tag}: installer started (pid {p.Id}); it stops this paused instance and installs.");
-            return p.WaitForExitAsync().ContinueWith(_ => p.Dispose(), TaskScheduler.Default);
+            return p.WaitForExitAsync().ContinueWith(_ =>
+            {
+                int code;
+                try { code = p.ExitCode; } catch { code = -1; }
+                p.Dispose();
+                return code;
+            }, TaskScheduler.Default);
         }
         catch (Exception ex)
         {
@@ -506,6 +564,32 @@ internal sealed class Updater : IDisposable
     {
         try { File.WriteAllText(Path.Combine(s.Dir, HandoffMarker), attempts.ToString()); }
         catch (Exception ex) { Log.Write($"Update {s.Tag}: could not write the handoff marker: {ex.Message}"); }
+    }
+
+    /// <summary>The skip list with entries at or below the running version dropped.</summary>
+    private static UpdateSkipList LoadSkips(Version running)
+    {
+        lock (SkipLock)
+        {
+            var skips = UpdateSkipList.Load(UpdateSkipList.DefaultPath);
+            if (skips.PruneAtOrBelow(running) > 0) skips.Save(UpdateSkipList.DefaultPath);
+            return skips;
+        }
+    }
+
+    private static void RememberSkip(string key, string reason)
+    {
+        try
+        {
+            lock (SkipLock)
+            {
+                var skips = UpdateSkipList.Load(UpdateSkipList.DefaultPath);
+                if (!skips.Add(key, reason)) return;
+                skips.Save(UpdateSkipList.DefaultPath);
+            }
+            Log.Write($"Update: not trying {key} again ({reason}).");
+        }
+        catch (Exception ex) { Log.Write($"Update: could not save the skip list: {ex.Message}"); }
     }
 
     private static void Discard(StagedUpdate s)
@@ -535,23 +619,13 @@ internal sealed class Updater : IDisposable
         return expected != null && expected.Length == 64 && actual == expected;
     }
 
-    private static async Task Download(HttpClient http, string url, string path)
-    {
-        string tmp = path + ".part";
-        using (var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
-        {
-            resp.EnsureSuccessStatusCode();
-            await using var src = await resp.Content.ReadAsStreamAsync();
-            await using var dst = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None);
-            await src.CopyToAsync(dst);
-            await dst.FlushAsync();
-        }
-        File.Move(tmp, path, true);
-    }
+    private static Task<bool> Download(HttpClient http, string url, string path, string partName, bool resumable) =>
+        ResumableDownload.ToFileAsync(http, url, path, partName, resumable, StallTimeout, MaxStalledAttempts);
 
     private static HttpClient NewClient()
     {
-        var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        // No total timeout: the update list has its own limit and downloads are limited on silence (see Download).
+        var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
         http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("SteamLZXTray", Sanitize(AppInfo.Version)));
         http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         http.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");

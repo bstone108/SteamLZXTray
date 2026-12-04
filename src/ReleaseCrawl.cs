@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace SteamLZXTray;
 
-/// <summary>One published (or listed) GitHub release and the download URLs of its assets.</summary>
+/// <summary>One published (or listed) GitHub release and the download URLs (and asset ids) of its assets.</summary>
 internal sealed class ReleaseAssetList
 {
     public string Tag { get; init; } = "";
@@ -12,48 +12,60 @@ internal sealed class ReleaseAssetList
     public bool Prerelease { get; init; }
     public List<string> AssetNames { get; init; } = new();
     public Dictionary<string, string> AssetUrls { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>GitHub asset ids; a re-uploaded asset gets a new id, so a remembered failure no longer applies to it.</summary>
+    public Dictionary<string, long> AssetIds { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
-/// <summary>The release and flavor-specific exe chosen by <see cref="ReleaseCrawl.Pick"/>.</summary>
-internal sealed record ReleasePick(string Tag, Version Version, string ExeName, string ExeUrl, string SumsUrl);
+/// <summary>One downloadable update: a release and the flavor exe (or the installer) to fetch from it.</summary>
+internal sealed record ReleasePick(string Tag, Version Version, string ExeName, string ExeUrl, string SumsUrl, long AssetId = 0)
+{
+    public bool IsInstaller => Flavors.IsInstallerAsset(ExeName);
+}
 
 /// <summary>
-/// Picks an update from the GitHub Releases list (newest first): the newest published, non-draft, non-prerelease
-/// release that is newer than the running version and that contains this flavor's exe (current name, then aliases)
-/// plus SHA256SUMS.txt. If no newer release has the flavor's file (for example after a future rename), falls back to
-/// SteamLZXTray.exe (the native installer) on the newest still-newer release that has it and SHA256SUMS.txt. Never
-/// picks a version older than or equal to the running copy, and never below <c>required</c> when that is set.
-/// The updater lists releases once per check (paginating only when needed).
+/// Orders the updates to try from the GitHub Releases list: every published, non-draft, non-prerelease release that is
+/// newer than the running version (and not below <c>required</c> when set) and has this flavor's exe plus
+/// SHA256SUMS.txt, newest first; then SteamLZXTray.exe (the native installer) on those newer releases, newest first. The
+/// updater tries them in order, so a missing or broken newest release falls back to the next one instead of stalling.
+/// Never offers a version older than or equal to the running copy. The updater lists releases once per check
+/// (paginating only when needed).
 /// </summary>
 internal static class ReleaseCrawl
 {
     public const string ReleasesUrl = "https://api.github.com/repos/bstone108/SteamLZXTray/releases?per_page=100";
 
-    public static ReleasePick? Pick(IEnumerable<ReleaseAssetList> releases, Version running, AppFlavor flavor, Version? required = null)
+    /// <summary>All usable updates, best first (see the class summary). <paramref name="skip"/> drops known-broken ones.</summary>
+    public static IReadOnlyList<ReleasePick> Candidates(IEnumerable<ReleaseAssetList> releases, Version running, AppFlavor flavor,
+        Version? required = null, Func<ReleasePick, bool>? skip = null)
     {
-        return PickMatching(releases, running, required, flavorOnly: true, flavor)
-            ?? PickMatching(releases, running, required, flavorOnly: false, flavor);
+        var list = releases as IReadOnlyCollection<ReleaseAssetList> ?? releases.ToList();
+        var flavorPicks = Matching(list, running, required, r => Flavors.PickReleaseExe(flavor, r.AssetNames));
+        var installerPicks = Matching(list, running, required, PickInstaller);
+        return flavorPicks.Concat(installerPicks).Where(p => skip == null || !skip(p)).ToList();
     }
 
-    static ReleasePick? PickMatching(IEnumerable<ReleaseAssetList> releases, Version running, Version? required, bool flavorOnly, AppFlavor flavor)
+    /// <summary>The best update (first of <see cref="Candidates"/>), or null.</summary>
+    public static ReleasePick? Pick(IEnumerable<ReleaseAssetList> releases, Version running, AppFlavor flavor, Version? required = null) =>
+        Candidates(releases, running, flavor, required).FirstOrDefault();
+
+    static IEnumerable<ReleasePick> Matching(IEnumerable<ReleaseAssetList> releases, Version running, Version? required,
+        Func<ReleaseAssetList, string?> exeOf)
     {
-        ReleasePick? best = null;
+        var picks = new List<ReleasePick>();
         foreach (var r in releases)
         {
             if (r.Draft || r.Prerelease) continue;
             if (r.Version is not Version v) continue;
             if (v <= running) continue;
             if (required != null && v < required) continue;
-            string? exe = flavorOnly
-                ? Flavors.PickReleaseExe(flavor, r.AssetNames)
-                : PickInstaller(r);
+            string? exe = exeOf(r);
             if (exe == null) continue;
             if (!r.AssetUrls.TryGetValue(exe, out var exeUrl) || string.IsNullOrEmpty(exeUrl)) continue;
             if (!TrySumsUrl(r, out var sumsUrl) || string.IsNullOrEmpty(sumsUrl)) continue;
-            if (best == null || v > best.Version)
-                best = new ReleasePick(r.Tag, v, exe, exeUrl, sumsUrl);
+            if (picks.Exists(p => p.Version == v)) continue; // the same version listed twice: keep the first
+            picks.Add(new ReleasePick(r.Tag, v, exe, exeUrl, sumsUrl, r.AssetIds.TryGetValue(exe, out long id) ? id : 0));
         }
-        return best;
+        return picks.OrderByDescending(p => p.Version);
     }
 
     static string? PickInstaller(ReleaseAssetList r)
@@ -61,31 +73,6 @@ internal static class ReleaseCrawl
         foreach (var have in r.AssetNames)
             if (Flavors.IsInstallerAsset(have)) return Flavors.InstallerExe;
         return null;
-    }
-
-    /// <summary>
-    /// Newest published installer (SteamLZXTray.exe + SHA256SUMS.txt) that is newer than
-    /// <paramref name="self"/> and, when set, newer than <paramref name="installed"/>.
-    /// The native installer uses this when no flavor asset is available; the caller must
-    /// still refuse to relaunch when the downloaded file is the same version or hash as itself.
-    /// </summary>
-    public static ReleasePick? PickNewerInstaller(IEnumerable<ReleaseAssetList> releases, Version self, Version? installed = null)
-    {
-        ReleasePick? best = null;
-        foreach (var r in releases)
-        {
-            if (r.Draft || r.Prerelease) continue;
-            if (r.Version is not Version v) continue;
-            if (v <= self) continue;
-            if (installed != null && v <= installed) continue;
-            string? exe = PickInstaller(r);
-            if (exe == null) continue;
-            if (!r.AssetUrls.TryGetValue(exe, out var exeUrl) || string.IsNullOrEmpty(exeUrl)) continue;
-            if (!TrySumsUrl(r, out var sumsUrl) || string.IsNullOrEmpty(sumsUrl)) continue;
-            if (best == null || v > best.Version)
-                best = new ReleasePick(r.Tag, v, exe, exeUrl, sumsUrl);
-        }
-        return best;
     }
 
     static bool TrySumsUrl(ReleaseAssetList r, out string? url)
@@ -118,6 +105,7 @@ internal static class ReleaseCrawl
         bool pre = el.TryGetProperty("prerelease", out var p) && p.ValueKind == JsonValueKind.True;
         var names = new List<string>();
         var urls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var ids = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         if (el.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
         {
             foreach (var a in assets.EnumerateArray())
@@ -127,6 +115,7 @@ internal static class ReleaseCrawl
                 if (name.Length == 0) continue;
                 names.Add(name);
                 urls[name] = url;
+                if (a.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.Number && idEl.TryGetInt64(out long id)) ids[name] = id;
             }
         }
         return new ReleaseAssetList
@@ -137,6 +126,7 @@ internal static class ReleaseCrawl
             Prerelease = pre,
             AssetNames = names,
             AssetUrls = urls,
+            AssetIds = ids,
         };
     }
 

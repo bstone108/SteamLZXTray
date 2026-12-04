@@ -33,6 +33,9 @@ internal enum HandoffOutcome
     /// <summary>The installer could not be started, or ended without stopping this instance; work resumed.
     /// (A successful handoff never returns: the installer stops this process, which cancels RunAsync.)</summary>
     LaunchFailed,
+    /// <summary>The native installer ran and reported that no release has anything for this copy (exit code
+    /// <see cref="UpdateHandoff.NothingToInstallExitCode"/>); work resumed. Don't relaunch it until a newer release.</summary>
+    NothingToInstall,
 }
 
 /// <summary>
@@ -43,9 +46,12 @@ internal enum HandoffOutcome
 /// </summary>
 internal sealed class UpdateHandoff
 {
+    /// <summary>Native installer exit code for "nothing to install" (EXIT_NOTHING_TO_INSTALL in installer/release_logic.h).</summary>
+    public const int NothingToInstallExitCode = 3;
+
     private readonly IUpdateHost _host;
     private readonly Func<StagedUpdate, bool> _verify;
-    private readonly Func<StagedUpdate, Task?> _launch;
+    private readonly Func<StagedUpdate, Task<int>?> _launch;
     private readonly Action<string> _status;
     private readonly TimeSpan _poll;
     private readonly object _lock = new();
@@ -54,9 +60,9 @@ internal sealed class UpdateHandoff
     private volatile bool _skipWindowWait;
 
     /// <param name="verify">True if the staged exe still matches its SHA256SUMS.txt.</param>
-    /// <param name="launch">Starts the installer; returns a task that completes when it exits, or null if it could not start.</param>
+    /// <param name="launch">Starts the installer; returns a task that completes with its exit code when it exits, or null if it could not start.</param>
     /// <param name="status">Shows (and logs) progress in the Status page's Update row.</param>
-    public UpdateHandoff(StagedUpdate update, IUpdateHost host, Func<StagedUpdate, bool> verify, Func<StagedUpdate, Task?> launch,
+    public UpdateHandoff(StagedUpdate update, IUpdateHost host, Func<StagedUpdate, bool> verify, Func<StagedUpdate, Task<int>?> launch,
         Action<string> status, TimeSpan? windowPoll = null)
     {
         _update = update;
@@ -136,8 +142,14 @@ internal sealed class UpdateHandoff
         }
         _status($"{tag}: paused for update; installer started, exiting");
 
-        // The installer stops this instance; it only ends first if something went wrong.
-        await installerExited.WaitAsync(ct);
+        // The installer stops this instance; it only ends first if something went wrong (or it found nothing to install).
+        int exitCode = await installerExited.WaitAsync(ct);
+        if (exitCode == NothingToInstallExitCode)
+        {
+            _status($"{tag}: the installer found nothing to install for this copy; resumed work, waiting for a newer release");
+            _host.EndHold("the installer found nothing to install");
+            return HandoffOutcome.NothingToInstall;
+        }
         _status($"{tag}: the installer ended without completing the update; resumed work");
         _host.EndHold("the installer ended without completing the update");
         return HandoffOutcome.LaunchFailed;
