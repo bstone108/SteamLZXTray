@@ -260,9 +260,38 @@ internal sealed class SteamGameState
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Workshop { get; set; }
 
+    /// <summary>Bytes Steam still has staged. Omitted when 0, so a settled game does not change state.json.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long StagingSize { get; set; }
+
+    /// <summary>Set only while it differs from <see cref="BuildId"/> (Steam is still committing that build).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TargetBuildId { get; set; }
+
     /// <summary>FullyInstalled is set, and Steam is not updating, validating, or missing files. SharedOnly and AppRunning still count.</summary>
     public static bool IsFullyInstalled(int stateFlags) =>
         (stateFlags & FullyInstalled) != 0 && (stateFlags & NotReady) == 0;
+
+    /// <summary>
+    /// Installed, and the manifest is not mid-update. Steam often leaves StateFlags at FullyInstalled while it is
+    /// still committing: StagingSize is non-zero, or TargetBuildID is the new build and buildid is still the old one.
+    /// A missing or "0" target build is not a mismatch (older manifests omit it).
+    /// </summary>
+    public static bool IsFullyInstalled(int stateFlags, long stagingSize, string? buildId, string? targetBuildId) =>
+        IsFullyInstalled(stateFlags) && stagingSize == 0 && !TargetBuildDiffers(buildId, targetBuildId);
+
+    public static bool IsFullyInstalled(AcfInfo manifest) =>
+        manifest != null && IsFullyInstalled(manifest.StateFlags, manifest.StagingSize, manifest.BuildId, manifest.TargetBuildId);
+
+    public static bool IsFullyInstalled(SteamGameState state) =>
+        state != null && IsFullyInstalled(state.StateFlags, state.StagingSize, state.BuildId, state.TargetBuildId);
+
+    public static bool TargetBuildDiffers(string? buildId, string? targetBuildId)
+    {
+        if (string.IsNullOrEmpty(targetBuildId) || targetBuildId == "0") return false;
+        if (string.IsNullOrEmpty(buildId)) return false;
+        return !string.Equals(buildId, targetBuildId, StringComparison.Ordinal);
+    }
 
     public static bool IsWorkshopBusy(string? workshop) => workshop == WorkshopBusy;
 
@@ -274,6 +303,8 @@ internal sealed class SteamGameState
         SizeOnDisk = a.SizeOnDisk,
         StateFlags = a.StateFlags,
         Workshop = string.IsNullOrEmpty(workshop) ? null : workshop,
+        StagingSize = a.StagingSize,
+        TargetBuildId = TargetBuildDiffers(a.BuildId, a.TargetBuildId) ? a.TargetBuildId : null,
     };
 
     public bool SameAs(SteamGameState other) =>

@@ -82,6 +82,8 @@ internal sealed class VdfNode
 internal sealed class AcfInfo
 {
     public string AppId = "", Name = "", InstallDir = "", BuildId = "", LastUpdated = "", SizeOnDisk = "";
+    public string TargetBuildId = "";
+    public long StagingSize;
     public int StateFlags;
     public string ManifestPath = "";
 
@@ -104,9 +106,11 @@ internal sealed class AcfInfo
                 BuildId = app.Str("buildid") ?? "",
                 LastUpdated = app.Str("LastUpdated") ?? "",
                 SizeOnDisk = app.Str("SizeOnDisk") ?? "",
+                TargetBuildId = app.Str("TargetBuildID") ?? "",
                 ManifestPath = path,
             };
             int.TryParse(app.Str("StateFlags"), out a.StateFlags);
+            long.TryParse(app.Str("StagingSize"), out a.StagingSize);
             return string.IsNullOrEmpty(a.AppId) || string.IsNullOrEmpty(a.InstallDir) ? null : a;
         }
         catch { return null; }
