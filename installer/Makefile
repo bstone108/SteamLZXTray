@@ -2,7 +2,7 @@
 # Usage: make VER=$(tr -d '\n' < ../VERSION.txt)
 # CI uses MSVC /MT on windows-latest; this target is for import verification on Linux.
 
-VER ?= 2026.12.04.03
+VER ?= 2026.12.04.04
 CC  ?= x86_64-w64-mingw32-gcc
 WINDRES ?= x86_64-w64-mingw32-windres
 OBJDUMP ?= x86_64-w64-mingw32-objdump

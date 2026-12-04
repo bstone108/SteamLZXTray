@@ -17,7 +17,7 @@ internal sealed class IdleMonitor : IDisposable
 
     private IntPtr _query;
     private readonly Dictionary<string, IntPtr> _diskCounters = new(StringComparer.OrdinalIgnoreCase);     // Disk Bytes/sec
-    private readonly Dictionary<string, double> _diskBytesPerSec = new(StringComparer.OrdinalIgnoreCase);  // total, raw
+    private readonly Dictionary<string, double> _diskTotalSmoothed = new(StringComparer.OrdinalIgnoreCase); // total, same EMA as other-apps
     private readonly HashSet<string> _wantedDrives = new(StringComparer.OrdinalIgnoreCase);
 
     private long _lastIdle, _lastKernel, _lastUser;
@@ -69,15 +69,15 @@ internal sealed class IdleMonitor : IDisposable
     public static string? DriveOf(string path) =>
         path.Length >= 2 && path[1] == ':' ? char.ToUpperInvariant(path[0]) + ":" : null;
 
-    /// <summary>Total drive throughput (all processes), for the status readout only. -1 if unknown.</summary>
+    /// <summary>Total drive throughput (all processes) on the volume, same EMA window as OtherDiskBytesPerSec. For the status readout. -1 if unknown.</summary>
     public double TotalDiskBytesPerSec(string volumeRoot)
     {
         string? d = DriveOf(volumeRoot);
         if (d == null) return -1;
-        lock (_lock) return _diskBytesPerSec.TryGetValue(d, out var v) ? v : -1;
+        lock (_lock) return _diskTotalSmoothed.TryGetValue(d, out var v) ? v : -1;
     }
 
-    /// <summary>Disk bytes/sec on the volume from other processes (own I/O subtracted). -1 if unknown.</summary>
+    /// <summary>Other-app disk bytes/sec on the volume (same EMA window as the total). -1 if unknown.</summary>
     public double OtherDiskBytesPerSec(string volumeRoot)
     {
         string? d = DriveOf(volumeRoot);
@@ -157,7 +157,6 @@ internal sealed class IdleMonitor : IDisposable
                             && (v.CStatus == 0 || v.CStatus == 1)) // PDH_CSTATUS_VALID_DATA / NEW_DATA
                         {
                             double total = Math.Max(0, v.doubleValue);
-                            _diskBytesPerSec[kv.Key] = total;
                             totals[kv.Key] = total;
                         }
                     }
@@ -168,7 +167,11 @@ internal sealed class IdleMonitor : IDisposable
             foreach (var kv in totals)
             {
                 double otherNow = VolumeOtherIo.OtherBytesPerSec(kv.Value, procRate, otherProcRate);
-                _diskSmoothed[kv.Key] = _diskSmoothed.TryGetValue(kv.Key, out var prev) ? prev * 0.6 + otherNow * 0.4 : otherNow;
+                bool have = _diskSmoothed.TryGetValue(kv.Key, out var prevOther);
+                _diskTotalSmoothed.TryGetValue(kv.Key, out var prevTotal);
+                var pair = VolumeOtherIo.SmoothDiskPair(prevOther, prevTotal, have, otherNow, kv.Value);
+                _diskSmoothed[kv.Key] = pair.Other;
+                _diskTotalSmoothed[kv.Key] = pair.Total;
             }
 
         // Foreground game

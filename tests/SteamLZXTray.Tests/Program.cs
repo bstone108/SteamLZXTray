@@ -63,6 +63,7 @@ var tests = new (string Name, Action Body)[]
     ("Cleanup of a framework-dependent build: no newest-folder fallback, leftover unpack folders are removed", ExtractFolderFrameworkDependent),
     ("Flavor switch: noframework removes all unpack folders and known leftover runtime files in the install dir; self-contained keeps only its unpack folder; user data is never touched", FlavorSwitchRuntimeCleanup),
     ("Drive idle: WOF/System leftover is ignored, other-app I/O is detected, including during compact and right after a file; same for every published name", OtherIoDetectionIgnoresOwnAndSeesOtherApps),
+    ("Status page: drive total and other-apps use the same EMA window, so other never reads higher than total", StatusPageDriveRatesStayConsistent),
 };
 
 int failed = 0;
@@ -1568,7 +1569,7 @@ static void OtherIoDetectionIgnoresOwnAndSeesOtherApps()
     // The exe name is unused: the same for every published asset, both flavors, and a renamed exe.
     const double mb = 1048576.0;
     const double threshold = 50 * mb; // default DriveThresholdMBps
-    static double Ema(double prev, double now, bool have) => have ? prev * 0.6 + now * 0.4 : now;
+    static double Ema(double prev, double now, bool have) => VolumeOtherIo.SmoothDisk(prev, now, have);
 
     string[] names =
     {
@@ -1664,6 +1665,67 @@ static void OtherIoDetectionIgnoresOwnAndSeesOtherApps()
     Check(VolumeOtherIo.IsExcludedPid(123, 123), "our PID is excluded");
     Check(!VolumeOtherIo.IsExcludedPid(456, 123), "other PIDs are counted");
     Check(VolumeOtherIo.DiskTransferCount(1, 2) == 3, "process rates use Read+Write only");
+}
+
+
+static void StatusPageDriveRatesStayConsistent()
+{
+    // Drive (total) used to be the raw last-second PDH value; Drive (other apps) was an EMA
+    // of the capped other-app rate. After a busy stretch, a sudden drop made lagged other
+    // read higher than the new raw total; a spike did the reverse. Both now use the same window.
+    const double mb = 1048576.0;
+
+    double laggedOther = 0;
+    bool have = false;
+    for (int i = 0; i < 6; i++)
+    {
+        double volume = 200 * mb;
+        laggedOther = VolumeOtherIo.SmoothDisk(laggedOther, VolumeOtherIo.OtherBytesPerSec(volume, 0, 200 * mb), have);
+        have = true;
+    }
+    double rawTotalAfterDrop = 10 * mb;
+    laggedOther = VolumeOtherIo.SmoothDisk(laggedOther, VolumeOtherIo.OtherBytesPerSec(rawTotalAfterDrop, 0, 10 * mb), true);
+    Check(laggedOther > rawTotalAfterDrop,
+        "reproduces the flip: a decaying other-apps EMA exceeds the raw last-second total after a drop");
+
+    double other = 0, total = 0;
+    have = false;
+    (double Volume, double Own, double Others)[] samples =
+    {
+        (200 * mb, 0, 200 * mb),
+        (200 * mb, 0, 200 * mb),
+        (200 * mb, 0, 200 * mb),
+        (200 * mb, 0, 200 * mb),
+        (200 * mb, 0, 200 * mb),
+        (10 * mb, 0, 10 * mb),    // drop: previously other > total
+        (10 * mb, 0, 10 * mb),
+        (180 * mb, 0, 180 * mb),  // spike: previously total >> other
+        (20 * mb, 0, 20 * mb),
+        (250 * mb, 5 * mb, 80 * mb), // compact plus other apps
+        (220 * mb, 5 * mb, 0),       // compact only: other 0, total high
+        (0, 0, 80 * mb),             // other-process I/O on another volume
+    };
+    foreach (var sample in samples)
+    {
+        double otherNow = VolumeOtherIo.OtherBytesPerSec(sample.Volume, sample.Own, sample.Others);
+        Check(otherNow <= sample.Volume, "capped other-now never exceeds the volume total");
+        (other, total) = VolumeOtherIo.SmoothDiskPair(other, total, have, otherNow, sample.Volume);
+        have = true;
+        Check(other <= total, $"status other ({other / mb:0.0} MB/s) must not exceed total ({total / mb:0.0} MB/s)");
+        Check(other >= 0 && total >= 0, "rates are not negative");
+    }
+
+    (other, total) = VolumeOtherIo.SmoothDiskPair(200 * mb, 200 * mb, true, 10 * mb, 10 * mb);
+    Check(other <= total, "after a drop, lagged other is not shown higher than the lagged total");
+    Check(other == total, "when other-now equals the volume total, the smoothed pair stays equal");
+
+    (other, total) = VolumeOtherIo.SmoothDiskPair(0, 0, false, 0, 220 * mb);
+    Check(other == 0, "compact-only I/O is not shown as other apps");
+    Check(total == 220 * mb, "drive total still shows the volume's compact I/O");
+
+    // Defensive cap: even if a stale other-now somehow exceeds this sample's total, the pair stays consistent.
+    (other, total) = VolumeOtherIo.SmoothDiskPair(200 * mb, 50 * mb, true, 200 * mb, 10 * mb);
+    Check(other <= total, "SmoothDiskPair caps a stale other-apps value by the smoothed total");
 }
 
 sealed class FakeLinkHost : IInstanceLinkHost
