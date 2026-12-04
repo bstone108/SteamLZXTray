@@ -15,9 +15,9 @@ internal static class LeftoverCleanup
     public static string ExtractBase => Path.Combine(Path.GetTempPath(), ".net", "SteamLZXTray");
 
     /// <summary>Clean everything for the running app. Logs one line when something was removed.</summary>
-    public static Result RunForApp(string installDir, string updatesDir, Version running)
+    public static Result RunForApp(string installDir, string updatesDir, Version running, AppFlavor flavor)
     {
-        var result = Run(installDir, updatesDir, ExtractBase, running, KeepExtractDir(ExtractBase, BundleId(Environment.ProcessPath), LoadedExtractDir()));
+        var result = Run(installDir, updatesDir, ExtractBase, running, KeepExtractDir(ExtractBase, BundleId(Environment.ProcessPath), LoadedExtractDir(), flavor));
         if (result.Removed.Count > 0)
             Log.Write($"Cleanup: removed {result.Removed.Count} leftover old binar{(result.Removed.Count == 1 ? "y" : "ies")} ({Fmt.Bytes(result.Bytes)}): {string.Join(", ", result.Removed.Select(Path.GetFileName))}" +
                       (result.InUse > 0 ? $"; {result.InUse} still in use, retried later." : "."));
@@ -61,12 +61,15 @@ internal static class LeftoverCleanup
 
     /// <summary>
     /// The extraction folder to keep for the running build. The host extracts to &lt;base&gt;\&lt;bundle ID&gt;, so the bundle ID read from
-    /// our own exe names it exactly. Failing that, the folder a loaded native library came from; failing that, the newest folder.
+    /// our own exe names it exactly. Failing that, the folder a loaded native library came from. A self-contained build
+    /// then falls back to the newest folder. A framework-dependent build usually has no unpack folder, so it does not use
+    /// that fallback (which would otherwise keep a leftover folder from a previous self-contained install).
     /// </summary>
-    public static string? KeepExtractDir(string extractBase, string? bundleId, string? loadedDir)
+    public static string? KeepExtractDir(string extractBase, string? bundleId, string? loadedDir, AppFlavor flavor = AppFlavor.SelfContained)
     {
         if (!string.IsNullOrEmpty(bundleId)) return Path.Combine(extractBase, bundleId);
         if (loadedDir != null) return loadedDir;
+        if (flavor == AppFlavor.Framework) return null;
         try
         {
             var dir = new DirectoryInfo(extractBase);

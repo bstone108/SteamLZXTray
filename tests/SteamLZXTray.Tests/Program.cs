@@ -45,6 +45,8 @@ var tests = new (string Name, Action Body)[]
     ("Update handoff: app exit while waiting for the file cancels without resuming", HandoffCancelledOnExit),
     ("Update handoff: a higher version replaces the pending one until the launch is committed", HandoffReplaceKeepsHigher),
     ("Manual launch policy: newer stages, same shows, older never goes backwards (pending counts)", LaunchPolicyRules),
+    ("Manual launch policy: same or higher version of the other flavor may switch; never downgrade", LaunchPolicyFlavorSwitch),
+    ("Release assets: SHA256SUMS lookup by flavor filename; local sums always name SteamLZXTray.exe", ReleaseAssetSums),
     ("Instance link protocol: HELLO/SHOW/STAGED requests and replies", InstanceLinkProtocol),
     ("Instance link over a real named pipe: version exchange and staged offer", InstanceLinkPipe),
     ("Instance link: no running copy (or a pre-link build) -> null, so the launched copy falls back", InstanceLinkAbsent),
@@ -53,6 +55,7 @@ var tests = new (string Name, Action Body)[]
     ("Data guard: update handoff (old exits, new stamps) never trips the old or the new copy", DataGuardHandoffNoFalseTrip),
     ("Cleanup after an update: old/current update folders, installer leftovers and old extraction folders go; newer staged, data and current stay", LeftoverCleanupRules),
     ("Cleanup keeps the running build's extraction folder: bundle ID read from the exe, else loaded folder, else newest", ExtractFolderToKeep),
+    ("Cleanup of a framework-dependent build: no newest-folder fallback, leftover unpack folders are removed", ExtractFolderFrameworkDependent),
 };
 
 int failed = 0;
@@ -821,15 +824,15 @@ static void LaunchPolicyRules()
     var v17 = new Version(2026, 11, 28, 17);
     var v01 = new Version(2026, 11, 29, 1);
     var v02 = new Version(2026, 11, 29, 2);
-    Check(LaunchPolicy.Decide(v01, v17, null) == LaunchDecision.Upgrade, "newer than running -> stage");
-    Check(LaunchPolicy.Decide(v01, v01, null) == LaunchDecision.Same, "same -> show window");
-    Check(LaunchPolicy.Decide(v17, v01, null) == LaunchDecision.Older, "older -> refused");
-    Check(LaunchPolicy.Decide(v01, v17, v02) == LaunchDecision.Older, "a higher pending update wins over a launched copy");
-    Check(LaunchPolicy.Decide(v02, v17, v01) == LaunchDecision.Upgrade, "higher than the pending update -> stage (replaces it)");
-    Check(LaunchPolicy.Decide(v02, v17, v02) == LaunchDecision.Same, "same as the pending update -> nothing to do");
-    Check(LaunchPolicy.DecideAgainstInstalled(v01, null) == LaunchDecision.Upgrade, "nothing installed -> install");
-    Check(LaunchPolicy.DecideAgainstInstalled(v01, v17) == LaunchDecision.Upgrade, "older build running without the link -> install (it exits after its file)");
-    Check(LaunchPolicy.DecideAgainstInstalled(v17, v01) == LaunchDecision.Older, "never install over a newer exe");
+    Check(LaunchPolicy.Decide(v01, AppFlavor.SelfContained, v17, AppFlavor.SelfContained, null, null) == LaunchDecision.Upgrade, "newer than running -> stage");
+    Check(LaunchPolicy.Decide(v01, AppFlavor.SelfContained, v01, AppFlavor.SelfContained, null, null) == LaunchDecision.Same, "same -> show window");
+    Check(LaunchPolicy.Decide(v17, AppFlavor.SelfContained, v01, AppFlavor.SelfContained, null, null) == LaunchDecision.Older, "older -> refused");
+    Check(LaunchPolicy.Decide(v01, AppFlavor.SelfContained, v17, AppFlavor.SelfContained, v02, AppFlavor.SelfContained) == LaunchDecision.Older, "a higher pending update wins over a launched copy");
+    Check(LaunchPolicy.Decide(v02, AppFlavor.SelfContained, v17, AppFlavor.SelfContained, v01, AppFlavor.SelfContained) == LaunchDecision.Upgrade, "higher than the pending update -> stage (replaces it)");
+    Check(LaunchPolicy.Decide(v02, AppFlavor.SelfContained, v17, AppFlavor.SelfContained, v02, AppFlavor.SelfContained) == LaunchDecision.Same, "same as the pending update -> nothing to do");
+    Check(LaunchPolicy.DecideAgainstInstalled(v01, AppFlavor.SelfContained, null, AppFlavor.SelfContained) == LaunchDecision.Upgrade, "nothing installed -> install");
+    Check(LaunchPolicy.DecideAgainstInstalled(v01, AppFlavor.SelfContained, v17, AppFlavor.SelfContained) == LaunchDecision.Upgrade, "older build running without the link -> install (it exits after its file)");
+    Check(LaunchPolicy.DecideAgainstInstalled(v17, AppFlavor.SelfContained, v01, AppFlavor.SelfContained) == LaunchDecision.Older, "never install over a newer exe");
     Check(Versions.Format(v01) == "2026.11.29.01" && Versions.Parse("v2026.11.29.01") == v01, "padded format round trip");
 }
 
@@ -837,9 +840,15 @@ static void InstanceLinkProtocol()
 {
     var host = new FakeLinkHost { Running = new Version(2026, 11, 29, 1), Pending = new Version(2026, 11, 29, 2) };
     var hello = InstanceLink.ParseHello(InstanceLink.Handle("HELLO 2026.11.29.03", host));
-    Check(hello != null && hello.Running == host.Running && hello.Pending == host.Pending && hello.Pid > 0, "HELLO reply round trip");
+    Check(hello != null && hello.Running == host.Running && hello.Pending == host.Pending && hello.Pid > 0
+        && hello.RunningFlavor == AppFlavor.SelfContained && hello.PendingFlavor == AppFlavor.SelfContained, "HELLO reply round trip with flavors");
     host.Pending = null;
-    Check(InstanceLink.ParseHello(InstanceLink.Handle("HELLO 2026.11.29.03", host))?.Pending == null, "no pending -> '-'");
+    host.RunningFlavor = AppFlavor.Framework;
+    var none = InstanceLink.ParseHello(InstanceLink.Handle("HELLO 2026.11.29.03", host));
+    Check(none?.Pending == null && none?.RunningFlavor == AppFlavor.Framework && none?.PendingFlavor == null, "no pending -> '-' and no pending flavor");
+    var old = InstanceLink.ParseHello("VERSION 2026.11.28.20 - 1234");
+    Check(old != null && old.Running == new Version(2026, 11, 28, 20) && old.Pending == null && old.Pid == 1234
+        && old.RunningFlavor == AppFlavor.SelfContained && old.PendingFlavor == null, "a pre-flavor 4-token reply is self-contained");
     Check(InstanceLink.Handle("SHOW launched copy 2026.11.29.01", host) == "OK" && host.Shown == 1, "SHOW");
     host.Offer = OfferResult.Started;
     var reply = InstanceLink.Handle(@"STAGED 2026.11.29.03 C:\Users\b s\AppData\Local\SteamLZXTray\updates\2026.11.29.03", host);
@@ -1047,10 +1056,88 @@ static void ExtractFolderToKeep()
     finally { try { Directory.Delete(root, true); } catch { } }
 }
 
+
+static void LaunchPolicyFlavorSwitch()
+{
+    var v19 = new Version(2026, 11, 28, 19);
+    var v20 = new Version(2026, 11, 28, 20);
+    var v01 = new Version(2026, 12, 3, 1);
+    var sc = AppFlavor.SelfContained;
+    var fw = AppFlavor.Framework;
+
+    Check(LaunchPolicy.Decide(v01, fw, v01, sc, null, null) == LaunchDecision.SwitchFlavor, "same version, other flavor -> switch");
+    Check(LaunchPolicy.Decide(v01, sc, v01, fw, null, null) == LaunchDecision.SwitchFlavor, "switch works in both directions");
+    Check(LaunchPolicy.Decide(v01, sc, v01, sc, null, null) == LaunchDecision.Same, "same version, same flavor -> show window");
+    Check(LaunchPolicy.Decide(v01, fw, v20, sc, null, null) == LaunchDecision.Upgrade, "newer version of the other flavor is an upgrade (and a switch)");
+    Check(LaunchPolicy.Decide(v20, fw, v01, sc, null, null) == LaunchDecision.Older, "older of the other flavor is still refused");
+    Check(LaunchPolicy.Decide(v01, fw, v20, sc, v01, sc) == LaunchDecision.SwitchFlavor, "same as pending version, other flavor than the pending one -> switch (replaces it)");
+    Check(LaunchPolicy.Decide(v01, sc, v20, sc, v01, sc) == LaunchDecision.Same, "same as pending version and flavor -> nothing to do");
+    Check(LaunchPolicy.Decide(v20, fw, v20, sc, v01, sc) == LaunchDecision.Older, "older than a pending update, even of the other flavor, is refused");
+
+    Check(LaunchPolicy.DecideAgainstInstalled(v01, fw, v01, sc) == LaunchDecision.SwitchFlavor, "nothing running: same version, other flavor -> install");
+    Check(LaunchPolicy.DecideAgainstInstalled(v01, sc, v01, sc) == LaunchDecision.Same, "nothing running: same version, same flavor -> show");
+    Check(LaunchPolicy.DecideAgainstInstalled(v19, fw, v01, sc) == LaunchDecision.Older, "nothing running: never install an older flavor over a newer exe");
+    Check(Flavors.Prefer(v01, fw, v01, sc) && !Flavors.Prefer(v01, sc, v01, sc) && !Flavors.Prefer(v20, fw, v01, sc), "Prefer: other flavor at the same version, not the same flavor, not an older version");
+}
+
+static void ReleaseAssetSums()
+{
+    Check(Flavors.ReleaseExeName(AppFlavor.SelfContained) == "SteamLZXTray.exe", "self-contained asset name stays SteamLZXTray.exe");
+    Check(Flavors.ReleaseExeName(AppFlavor.Framework) == "SteamLZXTray-framework.exe", "framework asset name");
+    string sums = """
+        aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  SteamLZXTray.exe
+        1111222233334444555566667777888811112222333344445555666677778888  SteamLZXTray-framework.exe
+        9999aaaabbbbcccc9999aaaabbbbcccc9999aaaabbbbcccc9999aaaabbbbcccc  SteamLZXTray-2026.12.03.01-win-x64.zip
+        """;
+    Check(Flavors.HashOf(sums, "SteamLZXTray.exe") == "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899", "hash of the self-contained exe");
+    Check(Flavors.HashOf(sums, "SteamLZXTray-framework.exe") == "1111222233334444555566667777888811112222333344445555666677778888", "hash of the framework exe, not the other one");
+    Check(Flavors.HashOf(sums, "missing.exe") == null, "unknown name");
+    Check(Flavors.HashOf("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef *SteamLZXTray-framework.exe\n", "SteamLZXTray-framework.exe")
+        == "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "GNU binary-mode *filename");
+    Check(Flavors.LocalSums("AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899")
+        == "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  SteamLZXTray.exe\n", "staged sums always use the install name");
+    Check(Flavors.Parse(null) == AppFlavor.SelfContained && Flavors.Parse("") == AppFlavor.SelfContained
+        && Flavors.Parse("flavor=selfcontained") == AppFlavor.SelfContained
+        && Flavors.Parse("flavor=framework") == AppFlavor.Framework
+        && Flavors.Parse("framework") == AppFlavor.Framework
+        && Flavors.Parse("flavor=framework; other") == AppFlavor.Framework, "flavor stamps, including Comments-style flavor=");
+}
+
+static void ExtractFolderFrameworkDependent()
+{
+    string root = Path.Combine(Path.GetTempPath(), "lzxextract-fw-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        string extract = Path.Combine(root, ".net", "SteamLZXTray");
+        foreach (var (name, age) in new[] { ("oldScA", 30), ("oldScB", 10) })
+        {
+            var d = Directory.CreateDirectory(Path.Combine(extract, name));
+            File.WriteAllBytes(Path.Combine(d.FullName, "lib.dll"), new byte[100]);
+            d.CreationTimeUtc = DateTime.UtcNow.AddMinutes(-age);
+        }
+
+        Check(LeftoverCleanup.KeepExtractDir(extract, null, null, AppFlavor.Framework) == null,
+            "framework-dependent, unidentified: do not fall back to the newest leftover folder");
+        Check(LeftoverCleanup.KeepExtractDir(extract, null, null, AppFlavor.SelfContained) == Path.Combine(extract, "oldScB"),
+            "self-contained still falls back to newest when the folder can't be identified");
+        // A framework-dependent exe that still has a bundle ID keeps that folder if it exists, and not the leftovers.
+        Check(LeftoverCleanup.KeepExtractDir(extract, "fwBundle", null, AppFlavor.Framework) == Path.Combine(extract, "fwBundle"),
+            "framework-dependent with a bundle ID names its folder (even if it does not exist yet)");
+
+        LeftoverCleanup.Run(Path.Combine(root, "Programs"), Path.Combine(root, "updates"), extract, new Version(2026, 12, 3, 1),
+            LeftoverCleanup.KeepExtractDir(extract, null, null, AppFlavor.Framework));
+        var left = Directory.Exists(extract) ? Directory.GetDirectories(extract) : Array.Empty<string>();
+        Check(left.Length == 0, "all leftover unpack folders removed: " + string.Join(", ", left.Select(Path.GetFileName)));
+    }
+    finally { try { Directory.Delete(root, true); } catch { } }
+}
+
 sealed class FakeLinkHost : IInstanceLinkHost
 {
     public Version Running { get; set; } = new(0, 0, 0, 0);
+    public AppFlavor RunningFlavor { get; set; } = AppFlavor.SelfContained;
     public Version? Pending { get; set; }
+    public AppFlavor? PendingFlavor { get; set; }
     public int Shown;
     public OfferResult Offer = OfferResult.Invalid;
     public Version? OfferedVersion;

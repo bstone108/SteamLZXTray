@@ -25,7 +25,13 @@
     <Product>Steam LZX Tray</Product>
     <Company>Brandon</Company>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <SelfContained>true</SelfContained>
+    <!-- Default is self-contained. A framework-dependent publish passes SelfContained=false (and, if needed, AppFlavor=framework). -->
+    <SelfContained Condition="'$(SelfContained)' == ''">true</SelfContained>
+    <AppFlavor Condition="'$(AppFlavor)' == '' and '$(SelfContained)' == 'false'">framework</AppFlavor>
+    <AppFlavor Condition="'$(AppFlavor)' == ''">selfcontained</AppFlavor>
+    <DefineConstants Condition="'$(AppFlavor)' == 'framework'">$(DefineConstants);FRAMEWORK_DEPENDENT</DefineConstants>
+    <!-- Stamped into FileVersionInfo.Comments so a running copy can read another exe's flavor without loading it. -->
+    <Description>flavor=$(AppFlavor)</Description>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>

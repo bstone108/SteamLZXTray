@@ -36,6 +36,13 @@ internal static class Installer
         catch { return null; }
     }
 
+    /// <summary>Flavor stamped into an exe's Comments field. Missing or unreadable (builds through 2026.11.28.20) is self-contained.</summary>
+    public static AppFlavor ExeFlavor(string path)
+    {
+        try { return File.Exists(path) ? Flavors.Parse(FileVersionInfo.GetVersionInfo(path).Comments) : AppFlavor.SelfContained; }
+        catch { return AppFlavor.SelfContained; }
+    }
+
     private static string Show(Version v) => Versions.Format(v);
 
     /// <summary>
@@ -48,7 +55,8 @@ internal static class Installer
     public static int RunManualLaunch()
     {
         var mine = Updater.RunningVersion;
-        Log.Write($"Launched copy {Show(mine)} from {CurrentExe}.");
+        var mineFlavor = AppInfo.Flavor;
+        Log.Write($"Launched copy {Show(mine)} ({Flavors.Format(mineFlavor)}) from {CurrentExe}.");
         try
         {
             bool sawBusy = false;
@@ -58,10 +66,10 @@ internal static class Installer
                 if (hello == null && sawBusy) hello = WaitForLink(mine, TimeSpan.FromMinutes(2)); // the busy copy is being replaced
                 if (hello == null) return LaunchWithoutLink(mine);
 
-                string pending = hello.Pending is Version p ? $", update {Show(p)} pending" : "";
-                var decision = LaunchPolicy.Decide(mine, hello.Running, hello.Pending);
-                Log.Write($"Launched copy {Show(mine)}: running copy is {Show(hello.Running)} (pid {hello.Pid}{pending}) -> {decision}.");
-                if (decision != LaunchDecision.Upgrade)
+                string pending = hello.Pending is Version p ? $", update {Show(p)} ({Flavors.Format(hello.PendingFlavor ?? AppFlavor.SelfContained)}) pending" : "";
+                var decision = LaunchPolicy.Decide(mine, mineFlavor, hello.Running, hello.RunningFlavor, hello.Pending, hello.PendingFlavor);
+                Log.Write($"Launched copy {Show(mine)} ({Flavors.Format(mineFlavor)}): running copy is {Show(hello.Running)} ({Flavors.Format(hello.RunningFlavor)}, pid {hello.Pid}{pending}) -> {decision}.");
+                if (decision is not (LaunchDecision.Upgrade or LaunchDecision.SwitchFlavor))
                 {
                     InstanceLink.Request(InstanceLink.PipeName, $"SHOW launched copy {Show(mine)}", TimeSpan.FromSeconds(5));
                     if (decision == LaunchDecision.Older) NoticeOlder(mine, hello.Pending is Version pv && pv > hello.Running ? pv : hello.Running);
@@ -113,11 +121,13 @@ internal static class Installer
     private static int LaunchWithoutLink(Version mine)
     {
         var installed = ExeVersion(InstallPath);
-        var decision = LaunchPolicy.DecideAgainstInstalled(mine, installed);
+        var installedFlavor = ExeFlavor(InstallPath);
+        var decision = LaunchPolicy.DecideAgainstInstalled(mine, AppInfo.Flavor, installed, installedFlavor);
         bool running = FindInstances(installedOnly: true) is var found && found.Count > 0;
         foreach (var p in found) p.Dispose();
-        Log.Write($"Launched copy {Show(mine)}: no link; installed {(installed is Version iv ? Show(iv) : "none")}, {(running ? "running (older build)" : "not running")} -> {decision}.");
-        if (decision == LaunchDecision.Upgrade) return RunInstall(silent: false);
+        string inst = installed is Version iv ? $"{Show(iv)} ({Flavors.Format(installedFlavor)})" : "none";
+        Log.Write($"Launched copy {Show(mine)} ({Flavors.Format(AppInfo.Flavor)}): no link; installed {inst}, {(running ? "running (older build)" : "not running")} -> {decision}.");
+        if (decision is LaunchDecision.Upgrade or LaunchDecision.SwitchFlavor) return RunInstall(silent: false);
 
         if (running)
         {
@@ -170,8 +180,8 @@ internal static class Installer
     public static int RunInstall(bool silent = false)
     {
         string src = CurrentExe;
-        Log.Write($"Installer{(silent ? " (silent update)" : "")}: launched from {src}; install path {InstallPath}");
-        // Never go backwards (a dev build without a version counts as oldest).
+        Log.Write($"Installer{(silent ? " (silent update)" : "")}: launched from {src} ({Flavors.Format(AppInfo.Flavor)}); install path {InstallPath}");
+        // Never go backwards (a dev build without a version counts as oldest). Same version, other flavor: a deliberate switch, allowed.
         if (ExeVersion(InstallPath) is Version installed && Updater.RunningVersion < installed)
         {
             Log.Write($"Installer: {Show(Updater.RunningVersion)} is older than the installed {Show(installed)}; not installing.");

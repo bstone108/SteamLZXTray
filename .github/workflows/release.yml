@@ -38,15 +38,24 @@ jobs:
           "fileversion=$file" >> $env:GITHUB_OUTPUT
           Write-Host "Version $v (file version $file)"
 
-      - name: Publish (win-x64, self-contained, single file)
+      - name: Publish (win-x64, self-contained and framework-dependent, single file)
         shell: pwsh
         run: |
+          $ver = '${{ steps.ver.outputs.version }}'
           dotnet publish src/SteamLZXTray.csproj -c Release -r win-x64 --self-contained true `
-            -p:PublishSingleFile=true -p:AppVersion=${{ steps.ver.outputs.version }} -o publish
+            -p:PublishSingleFile=true -p:AppVersion=$ver -o publish
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path publish/SteamLZXTray.exe)) { throw "SteamLZXTray.exe not produced" }
           $pv = (Get-Item publish/SteamLZXTray.exe).VersionInfo
-          Write-Host "ProductVersion=$($pv.ProductVersion) FileVersion=$($pv.FileVersion)"
+          Write-Host "SC ProductVersion=$($pv.ProductVersion) FileVersion=$($pv.FileVersion) Comments=$($pv.Comments)"
+
+          dotnet publish src/SteamLZXTray.csproj -c Release -r win-x64 --self-contained false `
+            -p:PublishSingleFile=true -p:AppFlavor=framework -p:AppVersion=$ver -o publish-framework
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path publish-framework/SteamLZXTray.exe)) { throw "framework SteamLZXTray.exe not produced" }
+          $fv = (Get-Item publish-framework/SteamLZXTray.exe).VersionInfo
+          Write-Host "FDD ProductVersion=$($fv.ProductVersion) FileVersion=$($fv.FileVersion) Comments=$($fv.Comments)"
+          if ($fv.Comments -notmatch 'framework') { throw "framework exe Comments should stamp flavor=framework, got: $($fv.Comments)" }
 
       - name: Package
         id: pkg
@@ -54,19 +63,25 @@ jobs:
         run: |
           $v = '${{ steps.ver.outputs.version }}'
           New-Item -ItemType Directory -Force dist-release | Out-Null
-          Copy-Item publish/SteamLZXTray.exe dist-release/
+          Copy-Item publish/SteamLZXTray.exe dist-release/SteamLZXTray.exe
+          Copy-Item publish-framework/SteamLZXTray.exe dist-release/SteamLZXTray-framework.exe
           $zipName = "SteamLZXTray-$v-win-x64.zip"
-          New-Item -ItemType Directory -Force zipstage | Out-Null
+          $zipFw = "SteamLZXTray-$v-win-x64-framework.zip"
+          New-Item -ItemType Directory -Force zipstage, zipstage-fw | Out-Null
           Copy-Item publish/SteamLZXTray.exe, README.md, LICENSE zipstage/
           Compress-Archive -Path zipstage/* -DestinationPath "dist-release/$zipName" -Force
+          Copy-Item dist-release/SteamLZXTray-framework.exe zipstage-fw/SteamLZXTray-framework.exe
+          Copy-Item README.md, LICENSE zipstage-fw/
+          Compress-Archive -Path zipstage-fw/* -DestinationPath "dist-release/$zipFw" -Force
           Push-Location dist-release
-          $lines = Get-ChildItem SteamLZXTray.exe, $zipName | ForEach-Object {
+          $lines = Get-ChildItem SteamLZXTray.exe, SteamLZXTray-framework.exe, $zipName, $zipFw | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
           }
           [IO.File]::WriteAllText("$PWD/SHA256SUMS.txt", (($lines -join "`n") + "`n"))
           Get-Content SHA256SUMS.txt
           Pop-Location
           "zip=$zipName" >> $env:GITHUB_OUTPUT
+          "zipfw=$zipFw" >> $env:GITHUB_OUTPUT
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -81,9 +96,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $v = '${{ steps.ver.outputs.version }}'
-          $notes = "Steam LZX Tray $v`n`nWindows 11 x64, self-contained single-file exe (no .NET install needed). Unsigned.`n`nRun SteamLZXTray.exe once: it installs itself to %LOCALAPPDATA%\Programs\SteamLZXTray and starts in the tray. Running a newer exe later updates in place.`n`nVerify with SHA256SUMS.txt."
+          $notes = "Steam LZX Tray $v`n`nWindows 10/11 x64, unsigned. Two single-file builds:`n`n- SteamLZXTray.exe — self-contained (the .NET 8 runtime is bundled; nothing else to install). Older builds auto-update to this file.`n- SteamLZXTray-framework.exe — smaller, framework-dependent. Needs the .NET 8 Desktop Runtime (Windows Desktop Runtime x64) from https://dot.net/v8. If the runtime is missing, the .NET host shows its own prompt.`n`nAutomatic updates stay on the flavor you already have. To switch, run the other exe yourself (same version or newer). An older copy is never installed over a newer one.`n`nRun the exe once: it installs itself to %LOCALAPPDATA%\Programs\SteamLZXTray and starts in the tray.`n`nVerify with SHA256SUMS.txt."
           gh release create "$env:GITHUB_REF_NAME" `
             dist-release/SteamLZXTray.exe `
+            dist-release/SteamLZXTray-framework.exe `
             dist-release/SHA256SUMS.txt `
             "dist-release/${{ steps.pkg.outputs.zip }}" `
+            "dist-release/${{ steps.pkg.outputs.zipfw }}" `
             --title "Steam LZX Tray $v" --notes "$notes" --verify-tag

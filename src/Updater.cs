@@ -9,7 +9,7 @@ namespace SteamLZXTray;
 
 /// <summary>
 /// Background auto-update from GitHub Releases (latest, non-draft, non-prerelease).
-/// Downloads SteamLZXTray.exe + SHA256SUMS.txt, verifies and stages them, then runs an <see cref="UpdateHandoff"/>:
+/// Downloads this build's flavor of the exe (SteamLZXTray.exe or SteamLZXTray-framework.exe) plus SHA256SUMS.txt, verifies and stages them, then runs an <see cref="UpdateHandoff"/>:
 /// wait for the window to close, pause after the current file, and only then launch the staged exe with --update
 /// (installer mode), which stops this already-paused instance, replaces the exe and relaunches.
 /// A handoff that was started but never finished (killed, reboot) is resumed at the next start before any work runs.
@@ -157,6 +157,18 @@ internal sealed class Updater : IDisposable
         }
     }
 
+    /// <summary>Flavor of the pending handoff, or null when none is pending.</summary>
+    public AppFlavor? PendingFlavor
+    {
+        get
+        {
+            StagedUpdate? staged = null;
+            lock (_lock) if (_handoff != null) staged = _handoff.Update;
+            staged ??= HighestMarked() is { } m ? new StagedUpdate("v" + Versions.Format(m.Version), m.Dir) : null;
+            return staged != null ? FlavorOf(staged) : null;
+        }
+    }
+
     /// <summary>
     /// Check GitHub. Returns the newer tag if one exists. Installs when auto-install is on or forceInstall.
     /// </summary>
@@ -195,16 +207,17 @@ internal sealed class Updater : IDisposable
             if (RequiredVersion is Version need && remote < need)
             { SetResult($"latest release {tag} is older than {Versions.Format(need)}, which the data needs; not installing"); return null; }
 
+            string exeName = Flavors.ReleaseExeName(AppInfo.Flavor);
             string? exeUrl = null, sumsUrl = null;
             if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
                 foreach (var a in assets.EnumerateArray())
                 {
                     string name = a.TryGetProperty("name", out var nm) ? nm.GetString() ?? "" : "";
                     string url = a.TryGetProperty("browser_download_url", out var u) ? u.GetString() ?? "" : "";
-                    if (name.Equals("SteamLZXTray.exe", StringComparison.OrdinalIgnoreCase)) exeUrl = url;
+                    if (name.Equals(exeName, StringComparison.OrdinalIgnoreCase)) exeUrl = url;
                     else if (name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) sumsUrl = url;
                 }
-            if (exeUrl == null || sumsUrl == null) { SetResult($"{tag} is newer but its assets are incomplete; skipped"); return null; }
+            if (exeUrl == null || sumsUrl == null) { SetResult($"{tag} is newer but its {exeName} / SHA256SUMS assets are incomplete; skipped"); return null; }
 
             if (!(_host.AutoInstallAllowed || forceInstall))
             {
@@ -237,18 +250,26 @@ internal sealed class Updater : IDisposable
         var staged = new StagedUpdate(tag, Path.Combine(UpdatesDir, tag.TrimStart('v', 'V')));
         Directory.CreateDirectory(staged.Dir);
 
-        // Reuse a previously staged, already-verified copy when it still matches SHA256SUMS.
+        // Reuse a previously staged, already-verified copy when it still matches the local SHA256SUMS.
         if (TryVerifyStaged(staged.Exe, staged.Sums, out _, out _)) return staged;
 
-        Log.Write($"Downloading update {tag} to {staged.Dir}");
+        string exeName = Flavors.ReleaseExeName(AppInfo.Flavor);
+        Log.Write($"Downloading update {tag} ({exeName}) to {staged.Dir}");
         SetProgress($"downloading {tag}...");
         await Download(http, sumsUrl, staged.Sums);
         await Download(http, exeUrl, staged.Exe);
         SetProgress($"verifying {tag}...");
-        if (TryVerifyStaged(staged.Exe, staged.Sums, out var actual, out var expected)) return staged;
+        string? expected = Flavors.HashOf(File.ReadAllText(staged.Sums), exeName);
+        string actual = Sha256File(staged.Exe);
+        if (expected != null && expected == actual)
+        {
+            // Stage as SteamLZXTray.exe so the installer and later re-verify don't care which asset name was downloaded.
+            File.WriteAllText(staged.Sums, Flavors.LocalSums(actual));
+            return staged;
+        }
 
         Discard(staged);
-        SetResult($"{tag} download FAILED verification (expected {expected ?? "none"}, got {actual}); deleted, not installed");
+        SetResult($"{tag} download FAILED verification (expected {expected ?? "none"} for {exeName}, got {actual}); deleted, not installed");
         return null;
     }
 
@@ -299,7 +320,6 @@ internal sealed class Updater : IDisposable
     {
         var staged = new StagedUpdate("v" + Versions.Format(version), Path.Combine(UpdatesDir, Versions.Format(version)));
         if (!Installer.SamePath(dir, staged.Dir)) { Log.Write($"Manual launch: refused staged copy outside the updates folder: {dir}"); return OfferResult.Invalid; }
-        if (version <= RunningVersion) return OfferResult.AlreadyNewer;
         if (!TryVerifyStaged(staged.Exe, staged.Sums, out var actual, out var expected))
         {
             Log.Write($"Manual launch: staged {staged.Tag} failed verification (expected {expected ?? "none"}, got {actual}); refused.");
@@ -310,19 +330,22 @@ internal sealed class Updater : IDisposable
             Log.Write($"Manual launch: staged exe is not version {staged.Tag}; refused.");
             return OfferResult.Invalid;
         }
+        // Same version, other flavor: a deliberate switch, allowed. Older, or same version and same flavor: refuse.
+        if (!Flavors.Prefer(version, FlavorOf(staged), RunningVersion, AppInfo.Flavor)) return OfferResult.AlreadyNewer;
         var result = OfferHandoff(staged, skipWindowWait: true);
         Log.Write($"Manual launch: {staged.Tag} offered by a launched copy: {result}.");
         return result;
     }
 
     /// <summary>
-    /// Start a handoff for a staged update, or switch a pending one to it when it is higher. Only the highest version is
-    /// ever kept: a lower or equal offer changes nothing (except that skipWindowWait still applies), and an offer that
-    /// arrives once a launch is committed gets <see cref="OfferResult.Busy"/>.
+    /// Start a handoff for a staged update, or switch a pending one to it when it is higher (or the same version and the
+    /// other flavor). Only the preferred offer is kept; a worse offer changes nothing (except that skipWindowWait still
+    /// applies), and an offer that arrives once a launch is committed gets <see cref="OfferResult.Busy"/>.
     /// </summary>
     private OfferResult OfferHandoff(StagedUpdate staged, bool skipWindowWait)
     {
         var version = VersionOf(staged);
+        var flavor = FlavorOf(staged);
         UpdateHandoff handoff;
         StagedUpdate? superseded = null;
         lock (_lock)
@@ -330,7 +353,7 @@ internal sealed class Updater : IDisposable
             if (_handoff != null)
             {
                 var current = _handoff.Update;
-                if (VersionOf(current) >= version)
+                if (!Flavors.Prefer(version, flavor, VersionOf(current), FlavorOf(current)))
                 {
                     if (skipWindowWait) _handoff.SkipWindowWait();
                     return OfferResult.AlreadyNewer;
@@ -341,7 +364,8 @@ internal sealed class Updater : IDisposable
             }
             else
             {
-                if (HighestMarked() is { } marked && marked.Version > version) return OfferResult.AlreadyNewer; // waiting to retry
+                if (HighestMarked() is { } marked && !Flavors.Prefer(version, flavor, marked.Version, Installer.ExeFlavor(Path.Combine(marked.Dir, "SteamLZXTray.exe"))))
+                    return OfferResult.AlreadyNewer; // waiting to retry a better offer
                 handoff = _handoff = new UpdateHandoff(staged, _host, Verify, Launch, ShowNote);
                 if (skipWindowWait) handoff.SkipWindowWait();
             }
@@ -359,6 +383,13 @@ internal sealed class Updater : IDisposable
     }
 
     private static Version VersionOf(StagedUpdate s) => Versions.Parse(s.Tag) ?? new Version(0, 0, 0, 0);
+    private static AppFlavor FlavorOf(StagedUpdate s) => Installer.ExeFlavor(s.Exe);
+
+    private static string Sha256File(string path)
+    {
+        using var fs = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+    }
 
     /// <summary>The highest staged update with a committed handoff (newer than this version), or null.</summary>
     private static (string Dir, Version Version)? HighestMarked()
@@ -368,7 +399,8 @@ internal sealed class Updater : IDisposable
             if (!Directory.Exists(UpdatesDir)) return null;
             var best = Directory.GetDirectories(UpdatesDir)
                 .Select(d => (Dir: d, Version: Versions.Parse(Path.GetFileName(d))))
-                .Where(x => x.Version != null && x.Version > RunningVersion && File.Exists(Path.Combine(x.Dir, HandoffMarker)))
+                .Where(x => x.Version != null && File.Exists(Path.Combine(x.Dir, HandoffMarker))
+                            && Flavors.Prefer(x.Version!, Installer.ExeFlavor(Path.Combine(x.Dir, "SteamLZXTray.exe")), RunningVersion, AppInfo.Flavor))
                 .OrderByDescending(x => x.Version)
                 .FirstOrDefault();
             return best.Dir == null ? null : (best.Dir, best.Version!);
@@ -527,7 +559,7 @@ internal sealed class Updater : IDisposable
 
 
     /// <summary>Remove old binaries and staged copies (see <see cref="LeftoverCleanup"/>). True if something was still in use.</summary>
-    public static bool CleanupLeftovers() => LeftoverCleanup.RunForApp(Installer.InstallDir, UpdatesDir, RunningVersion).InUse > 0;
+    public static bool CleanupLeftovers() => LeftoverCleanup.RunForApp(Installer.InstallDir, UpdatesDir, RunningVersion, AppInfo.Flavor).InUse > 0;
 
     public void Dispose()
     {

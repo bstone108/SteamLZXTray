@@ -23,8 +23,11 @@ internal enum OfferResult
 internal interface IInstanceLinkHost
 {
     Version Running { get; }
+    AppFlavor RunningFlavor { get; }
     /// <summary>Version of a pending update handoff, or null.</summary>
     Version? Pending { get; }
+    /// <summary>Flavor of the pending update, or null when none is pending.</summary>
+    AppFlavor? PendingFlavor { get; }
     void ShowWindow(string reason);
     OfferResult OfferStaged(Version version, string dir);
 }
@@ -33,11 +36,13 @@ internal interface IInstanceLinkHost
 /// The single-instance link: besides the named Show/Update/Exit events, the running copy serves a per-user, per-session
 /// named pipe (current user only) so another copy can exchange versions with it. One text request line, one reply line:
 /// <code>
-/// HELLO &lt;version&gt;            -> VERSION &lt;running&gt; &lt;pending or -&gt; &lt;pid&gt;
+/// HELLO &lt;version&gt;            -> VERSION &lt;running&gt; &lt;pending or -&gt; &lt;pid&gt; [&lt;runningFlavor&gt; [&lt;pendingFlavor or -&gt;]]
 /// SHOW &lt;reason&gt;              -> OK
 /// STAGED &lt;version&gt; &lt;dir&gt;     -> Started | Replaced | AlreadyNewer | Busy | Invalid   (an OfferResult)
 /// </code>
-/// Builds up to 2026.11.28.17 have no pipe; a launched copy then falls back to the events.
+/// Flavor fields were added in 2026.12.03.01; older replies have only four tokens and are treated as self-contained.
+/// Builds up to 2026.11.28.17 have no pipe; a launched copy then falls back to the events. The STAGED line is unchanged
+/// so a newer copy can still hand a higher-version exe to a 2026.11.28.18–.20 running copy (flavor is read from the staged exe).
 /// </summary>
 internal static class InstanceLink
 {
@@ -53,8 +58,8 @@ internal static class InstanceLink
         }
     }
 
-    /// <summary>Reply of the running copy to HELLO.</summary>
-    public sealed record Hello(Version Running, Version? Pending, int Pid);
+    /// <summary>Reply of the running copy to HELLO. Flavors default to self-contained when the running copy is older and omits them.</summary>
+    public sealed record Hello(Version Running, Version? Pending, int Pid, AppFlavor RunningFlavor = AppFlavor.SelfContained, AppFlavor? PendingFlavor = null);
 
     // ------------------------------------------------------------------ protocol (pure)
 
@@ -64,7 +69,9 @@ internal static class InstanceLink
         switch (verb)
         {
             case "HELLO":
-                return $"VERSION {Versions.Format(host.Running)} {(host.Pending is Version p ? Versions.Format(p) : "-")} {Environment.ProcessId}";
+                string pending = host.Pending is Version p ? Versions.Format(p) : "-";
+                string pendingFlavor = host.Pending is Version ? Flavors.Format(host.PendingFlavor ?? AppFlavor.SelfContained) : "-";
+                return $"VERSION {Versions.Format(host.Running)} {pending} {Environment.ProcessId} {Flavors.Format(host.RunningFlavor)} {pendingFlavor}";
             case "SHOW":
                 host.ShowWindow(rest);
                 return "OK";
@@ -79,8 +86,14 @@ internal static class InstanceLink
     public static Hello? ParseHello(string? reply)
     {
         var parts = (reply ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length != 4 || parts[0] != "VERSION" || Versions.Parse(parts[1]) is not Version running) return null;
-        return new Hello(running, Versions.Parse(parts[2]), int.TryParse(parts[3], out int pid) ? pid : 0);
+        if (parts.Length < 4 || parts[0] != "VERSION" || Versions.Parse(parts[1]) is not Version running) return null;
+        var pending = Versions.Parse(parts[2]);
+        int pid = int.TryParse(parts[3], out int n) ? n : 0;
+        // 2026.11.28.18–.20 replied with four tokens only; those builds were all self-contained.
+        var runningFlavor = parts.Length >= 5 ? Flavors.Parse(parts[4]) : AppFlavor.SelfContained;
+        AppFlavor? pendingFlavor = parts.Length >= 6 && parts[5] != "-" ? Flavors.Parse(parts[5])
+            : pending != null ? AppFlavor.SelfContained : null;
+        return new Hello(running, pending, pid, runningFlavor, pendingFlavor);
     }
 
     public static OfferResult ParseOffer(string? reply) =>

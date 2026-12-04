@@ -148,7 +148,9 @@ internal sealed class TrayContext : ApplicationContext, IUpdateHost, IInstanceLi
     // ------------------------------------------------------------------ IInstanceLinkHost
 
     public Version Running => Updater.RunningVersion;
+    public AppFlavor RunningFlavor => AppInfo.Flavor;
     public Version? Pending => _updater.PendingVersion;
+    public AppFlavor? PendingFlavor => _updater.PendingFlavor;
 
     public void ShowWindow(string reason)
     {

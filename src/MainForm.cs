@@ -82,6 +82,7 @@ internal sealed partial class MainForm : Form
         logTab.Controls.Add(_log);
         tabs.TabPages.Add(logTab);
         tabs.TabPages.Add(InstructionsTab.Build());
+        tabs.TabPages.Add(InfoTab.Build());
         Controls.Add(tabs);
         tabs.Selecting += (_, e) => { if (_statusLocked && e.TabPage != _statusPage) e.Cancel = true; };
 
