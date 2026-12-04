@@ -21,7 +21,8 @@ internal sealed class IdleMonitor : IDisposable
     private readonly HashSet<string> _wantedDrives = new(StringComparer.OrdinalIgnoreCase);
 
     private long _lastIdle, _lastKernel, _lastUser;
-    private readonly OwnIoAccounting _ownIo = new();
+    private ulong _lastOwnIo;
+    private readonly OtherProcessIo _otherProcessIo = new();
     private DateTime _lastSample = DateTime.UtcNow;
 
     private volatile string[] _gameRoots = Array.Empty<string>();
@@ -48,19 +49,10 @@ internal sealed class IdleMonitor : IDisposable
     }
 
     /// <summary>
-    /// Credit bytes of our own work (typically after a compact or decompress). WOF writes often
-    /// appear on the volume under System, not in this process's counters, so they would otherwise
-    /// stay in the smoothed "other" I/O and make WaitForIdle pause after every file.
+    /// Kept so compact/decompress call sites stay unchanged. Other-app I/O is measured from
+    /// other processes' counters (see VolumeOtherIo); this no longer credits or zeros the EMA.
     /// </summary>
-    public void AddAttributedIo(long bytes)
-    {
-        _ownIo.AddCredit(bytes);
-        lock (_lock)
-        {
-            foreach (var k in _diskSmoothed.Keys.ToList())
-                _diskSmoothed[k] = 0;
-        }
-    }
+    public void AddAttributedIo(long bytes) { }
 
     public void SetGameRoots(IEnumerable<string> roots)
     {
@@ -101,7 +93,7 @@ internal sealed class IdleMonitor : IDisposable
         try { Native.PdhOpenQueryW(null, IntPtr.Zero, out _query); } catch (Exception ex) { Log.Write("PDH unavailable: " + ex.Message); }
         Native.GetSystemTimes(out _lastIdle, out _lastKernel, out _lastUser);
         Native.GetProcessIoCounters(Native.GetCurrentProcess(), out var io0);
-        _ownIo.ProcessRate(OwnIoAccounting.ProcessTransferCount(io0.ReadTransferCount, io0.WriteTransferCount, io0.OtherTransferCount), 1);
+        _lastOwnIo = VolumeOtherIo.DiskTransferCount(io0.ReadTransferCount, io0.WriteTransferCount);
         while (!_stop)
         {
             Thread.Sleep(1000);
@@ -132,13 +124,15 @@ internal sealed class IdleMonitor : IDisposable
             OtherCpuSmoothed = OtherCpuSmoothed * 0.75 + other * 0.25;
         }
 
-        // Own process I/O (Read+Write+Other). WOF/System leftovers are excluded via credit below.
+        // Own process I/O (Read+Write only; Other is not disk and is not in the volume PDH counter).
         double procRate = 0;
         if (Native.GetProcessIoCounters(Native.GetCurrentProcess(), out var io))
         {
-            ulong cur = OwnIoAccounting.ProcessTransferCount(io.ReadTransferCount, io.WriteTransferCount, io.OtherTransferCount);
-            procRate = _ownIo.ProcessRate(cur, secs);
+            ulong cur = VolumeOtherIo.DiskTransferCount(io.ReadTransferCount, io.WriteTransferCount);
+            procRate = cur >= _lastOwnIo ? (cur - _lastOwnIo) / secs : 0;
+            _lastOwnIo = cur;
         }
+        double otherProcRate = _otherProcessIo.Sample(_ownPid, secs);
 
         // Disk counters
         var totals = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
@@ -170,14 +164,10 @@ internal sealed class IdleMonitor : IDisposable
             }
         }
 
-        double maxLeftover = 0;
-        foreach (var total in totals.Values)
-            maxLeftover = Math.Max(maxLeftover, Math.Max(0, total - procRate));
-        double creditRate = _ownIo.ConsumeCreditRate(maxLeftover, secs);
         lock (_lock)
             foreach (var kv in totals)
             {
-                double otherNow = OwnIoAccounting.OtherRate(kv.Value, procRate, creditRate);
+                double otherNow = VolumeOtherIo.OtherBytesPerSec(kv.Value, procRate, otherProcRate);
                 _diskSmoothed[kv.Key] = _diskSmoothed.TryGetValue(kv.Key, out var prev) ? prev * 0.6 + otherNow * 0.4 : otherNow;
             }
 

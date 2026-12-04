@@ -62,7 +62,7 @@ var tests = new (string Name, Action Body)[]
     ("Cleanup keeps the running build's extraction folder: bundle ID read from the exe, else loaded folder, else newest", ExtractFolderToKeep),
     ("Cleanup of a framework-dependent build: no newest-folder fallback, leftover unpack folders are removed", ExtractFolderFrameworkDependent),
     ("Flavor switch: noframework removes all unpack folders and known leftover runtime files in the install dir; self-contained keeps only its unpack folder; user data is never touched", FlavorSwitchRuntimeCleanup),
-    ("Self-I/O exclusion: WOF/System leftover is not counted as other processes; same for every published name and a renamed exe", SelfIoExclusionIgnoresExecutableName),
+    ("Drive idle: WOF/System leftover is ignored, other-app I/O is detected, including during compact and right after a file; same for every published name", OtherIoDetectionIgnoresOwnAndSeesOtherApps),
 };
 
 int failed = 0;
@@ -1560,13 +1560,15 @@ static void FlavorSwitchRuntimeCleanup()
 }
 
 
-static void SelfIoExclusionIgnoresExecutableName()
+
+static void OtherIoDetectionIgnoresOwnAndSeesOtherApps()
 {
-    // Own-I/O exclusion uses process counters plus attributed credit, never the exe name.
-    // WOF compact I/O often appears on the volume under System; a one-second credit spike
-    // left the smoothed "other" I/O high, so WaitForIdle paused after every file.
+    // Other-app I/O is min(volume leftover after our process, other processes' Read+Write).
+    // System (WOF compact) is not in the other-process sum, so it is not treated as another app.
+    // The exe name is unused: the same for every published asset, both flavors, and a renamed exe.
     const double mb = 1048576.0;
     const double threshold = 50 * mb; // default DriveThresholdMBps
+    static double Ema(double prev, double now, bool have) => have ? prev * 0.6 + now * 0.4 : now;
 
     string[] names =
     {
@@ -1583,72 +1585,85 @@ static void SelfIoExclusionIgnoresExecutableName()
 
     foreach (var name in names)
     {
-        var acc = new OwnIoAccounting();
-        ulong proc = 0;
-        acc.ProcessRate(proc, 1); // seed, like IdleMonitor startup
-
-        // During compact: volume 80 MB/s (mostly System/WOF), process counters 5 MB/s, no credit yet.
+        // (a) WOF/System leftover during and after files, no other apps: must not pause.
         double smoothed = 0;
         bool have = false;
-        for (int i = 0; i < 3; i++)
+        for (int file = 0; file < 5; file++)
         {
-            proc += (ulong)(5 * mb);
-            double procRate = acc.ProcessRate(proc, 1);
-            double total = 80 * mb;
-            double creditRate = acc.ConsumeCreditRate(Math.Max(0, total - procRate), 1);
-            double otherNow = OwnIoAccounting.OtherRate(total, procRate, creditRate);
-            smoothed = have ? smoothed * 0.6 + otherNow * 0.4 : otherNow;
+            for (int i = 0; i < 3; i++)
+            {
+                double otherNow = VolumeOtherIo.OtherBytesPerSec(220 * mb, 5 * mb, 0);
+                Check(otherNow == 0, name + ": WOF/System leftover is not other-app I/O during compact");
+                smoothed = Ema(smoothed, otherNow, have);
+                have = true;
+            }
+            for (int i = 0; i < 2; i++)
+            {
+                double otherNow = VolumeOtherIo.OtherBytesPerSec(200 * mb, 0, 0);
+                Check(otherNow == 0, name + ": residual WOF/System I/O after a file is not other-app I/O");
+                smoothed = Ema(smoothed, otherNow, have);
+            }
+            Check(smoothed < threshold, name + ": EMA stays below the drive threshold when only our compact I/O is on the volume");
+        }
+
+        // (b) Other-app I/O arriving right after a file (the .02 credit path hid this).
+        {
+            double otherNow = VolumeOtherIo.OtherBytesPerSec(250 * mb, 0, 80 * mb);
+            Check(otherNow == 80 * mb, name + ": a game download or copy on this volume is detected even right after our file");
+            for (int i = 0; i < 5; i++)
+            {
+                otherNow = VolumeOtherIo.OtherBytesPerSec(250 * mb, 0, 80 * mb);
+                smoothed = Ema(smoothed, otherNow, have);
+                have = true;
+            }
+            Check(smoothed > threshold, name + ": sustained other-app I/O on the volume exceeds the drive threshold");
+        }
+    }
+
+    // Other-app I/O during our compact: leftover includes WOF, but the cap is the other-process rate.
+    {
+        double otherNow = VolumeOtherIo.OtherBytesPerSec(300 * mb, 5 * mb, 80 * mb);
+        Check(otherNow == 80 * mb, "other-app I/O is detected during our compact (capped at the other-process rate, not the WOF leftover)");
+        Check(otherNow > threshold, "that other-app I/O is above the drive threshold");
+    }
+
+    // Other-app I/O on a different volume does not pause work on a quiet library drive.
+    {
+        double otherNow = VolumeOtherIo.OtherBytesPerSec(10 * mb, 5 * mb, 80 * mb);
+        Check(otherNow == 5 * mb, "other-app I/O on a different volume is capped by this volume's leftover");
+        Check(otherNow < threshold, "a quiet library volume does not pause for I/O on another drive");
+    }
+
+    Check(VolumeOtherIo.OtherBytesPerSec(40 * mb, 40 * mb, 40 * mb) == 0,
+        "other I/O is zero when the volume matches our process counters");
+
+    // Sequence matching the .01 Destiny 2 log (Drive busy 200-310 MB/s after files), then a Steam update.
+    {
+        double smoothed = 0;
+        bool have = false;
+        double[] leftovers = { 214.4, 239.8, 219.5, 217.6, 242.9, 210.3, 233.7, 245.7, 234.8, 248.3, 310.5, 211.3 };
+        foreach (var v in leftovers)
+        {
+            double otherNow = VolumeOtherIo.OtherBytesPerSec((v + 5) * mb, 5 * mb, 0);
+            Check(otherNow == 0, $"log-like {v.ToString("0.0")} MB/s WOF leftover must not count as other-app I/O");
+            smoothed = Ema(smoothed, otherNow, have);
             have = true;
-            Check(otherNow > threshold, name + ": during compact, System I/O still looks like other until the file is attributed");
+            Check(smoothed < threshold, "simulated Destiny 2 sequence must not trip Drive busy");
         }
-        Check(smoothed > threshold, name + ": without a reset, the EMA of other I/O would still be high when WaitForIdle runs after the file");
-
-        // After CompressLzx: credit the file's I/O and drop the EMA (IdleMonitor.AddAttributedIo).
-        acc.AddCredit((long)((5 * 3 + 80 * 3) * mb));
-        smoothed = 0;
-        Check(smoothed < threshold, name + ": WaitForIdle after the file must not see the during-file EMA as other I/O");
-
-        // Residual PDH lag: volume still shows 80 MB/s for 2 s, process is quiet.
-        for (int i = 0; i < 2; i++)
+        for (int i = 0; i < 6; i++)
         {
-            double procRate = acc.ProcessRate(proc, 1);
-            double total = 80 * mb;
-            double creditRate = acc.ConsumeCreditRate(Math.Max(0, total - procRate), 1);
-            double otherNow = OwnIoAccounting.OtherRate(total, procRate, creditRate);
-            smoothed = smoothed * 0.6 + otherNow * 0.4;
-            Check(otherNow < threshold, name + ": residual WOF/System I/O after attributing the file must not count as other processes");
-            Check(smoothed < threshold, name + ": smoothed other I/O after the file must stay below the drive threshold");
+            double otherNow = VolumeOtherIo.OtherBytesPerSec(250 * mb, 0, 80 * mb);
+            Check(otherNow == 80 * mb, "Steam update / copy on the volume is visible");
+            smoothed = Ema(smoothed, otherNow, have);
         }
+        Check(smoothed > threshold, "simulated Steam update after the Destiny 2 sequence must trip Drive busy");
     }
 
-    // Process counters already include the I/O: do not also consume credit for it.
-    {
-        var acc = new OwnIoAccounting();
-        ulong proc = 0;
-        acc.ProcessRate(proc, 1);
-        acc.AddCredit((long)(40 * mb));
-        proc += (ulong)(40 * mb);
-        double procRate = acc.ProcessRate(proc, 1);
-        double total = 40 * mb;
-        double creditRate = acc.ConsumeCreditRate(Math.Max(0, total - procRate), 1);
-        Check(creditRate == 0, "credit is not consumed when process counters already account for the I/O");
-        Check(OwnIoAccounting.OtherRate(total, procRate, creditRate) == 0, "other I/O is zero when the volume matches our process counters");
-    }
-
-    // Unused credit expires and must not hide a later game's I/O.
-    {
-        var acc = new OwnIoAccounting();
-        acc.ProcessRate(0, 1);
-        acc.AddCredit((long)(200 * mb));
-        for (int i = 0; i < OwnIoAccounting.CreditTtlSamples; i++)
-            acc.ConsumeCreditRate(0, 1);
-        double creditRate = acc.ConsumeCreditRate(80 * mb, 1);
-        Check(creditRate == 0, "expired credit must not hide later other I/O");
-        Check(OwnIoAccounting.OtherRate(80 * mb, 0, creditRate) > threshold,
-            "a later game's I/O is still visible after own-I/O credit expires");
-    }
-
-    Check(OwnIoAccounting.ProcessTransferCount(1, 2, 3) == 6, "process I/O includes OtherTransferCount");
+    Check(VolumeOtherIo.IsExcludedPid(4, 99), "System is excluded");
+    Check(VolumeOtherIo.IsExcludedPid(0, 99), "Idle is excluded");
+    Check(VolumeOtherIo.IsExcludedPid(123, 123), "our PID is excluded");
+    Check(!VolumeOtherIo.IsExcludedPid(456, 123), "other PIDs are counted");
+    Check(VolumeOtherIo.DiskTransferCount(1, 2) == 3, "process rates use Read+Write only");
 }
 
 sealed class FakeLinkHost : IInstanceLinkHost
