@@ -1,139 +1,91 @@
 # Steam LZX Tray
 
-A Windows 11 tray tool that compresses your Steam libraries (and any custom folders you add) in the background using **WOF LZX**, the same compression as `compact /c /exe:lzx`. It is not NTFS LZNT1.
+Steam LZX Tray sits in the Windows tray and compresses your Steam library in the background. It uses Windows' own LZX compression (the same kind as `compact /c /exe:lzx`), so games still run and just take less disk space. You can add other folders too.
 
-Three exes for Windows 10/11 x64 (unsigned, so SmartScreen may warn on first launch: More info → Run anyway):
+You don't have to set anything up. The first time you run it, it installs itself, starts in the tray, and starts compressing your Steam library right away. You don't have to do anything else. It only works while the PC is idle enough, and it pauses itself when you are using the PC. Click the tray icon if you want the extra settings. You can leave them as they are.
 
-- `SteamLZXTray.exe` is a small **native installer**. It needs nothing but Windows (no .NET, no Visual C++ runtime). A status window shows each step, then closes itself when the handoff is done. On a fresh install (or over a copy with no flavor stamp) it detects whether the .NET 8 Desktop Runtime (x64) is already installed and picks the lite (`noframework`) or full (`withframework`) app; over an existing copy it keeps that copy's flavor (a noframework copy on a PC whose runtime is gone gets withframework). It downloads that app from this release, verifies `SHA256SUMS.txt`, and installs it through the same patient handoff as a regular update. If that file is missing or never matches its hash, it tries the next candidate: other still-newer releases with that flavor (newest first), then a newer installer, which it hands off to. Only when nothing usable is left does it stop with an error (exit code 3, which tells an updating app to wait for a newer release). Use this if you do not know which build you need, or if an older self-contained copy (through 2026.12.03.06) is auto-updating: those builds look up `SteamLZXTray.exe` on the latest release and will get the installer, which then puts the right app in place. It is not the default update path for current app builds.
-- `SteamLZXTray-withframework.exe` is the **self-contained** app: the .NET 8 runtime is bundled, nothing else to install. This is the usual direct download. (Builds through 2026.12.03.06 used the name `SteamLZXTray.exe` for this app; that name is now the installer.)
-- `SteamLZXTray-noframework.exe` is a smaller app that uses the **.NET 8 Desktop Runtime** already on the PC (Windows Desktop Runtime x64, from [https://dot.net/v8](https://dot.net/v8)). (2026.12.03.01–.04 called this file `SteamLZXTray-framework.exe`.)
+## Download and install
 
-## Download
-Get the latest build from **[Releases](https://github.com/bstone108/SteamLZXTray/releases/latest)**:
-- `SteamLZXTray.exe`: the native installer. If you don't know which one you need, pick me and I'll figure it out, download it and install for you!
-- `SteamLZXTray-withframework.exe`: includes .NET, works on any Windows.
-- `SteamLZXTray-noframework.exe`: smaller, needs the .NET 8 Desktop Runtime.
-- `SteamLZXTray-<version>-win-x64-withframework.zip` and `SteamLZXTray-<version>-win-x64-noframework.zip`: the matching app exe plus README and LICENSE.
-- `SHA256SUMS.txt`: checksums for every asset. Check with `certutil -hashfile SteamLZXTray-withframework.exe SHA256` (or the file you actually downloaded).
+Get the latest build from [Releases](https://github.com/bstone108/SteamLZXTray/releases/latest). It runs on 64-bit Windows 10 or 11. The download is not signed, so SmartScreen may warn you the first time: choose **More info**, then **Run anyway**.
 
-## Install, update, uninstall
-- **Install or update**: run the downloaded exe (`SteamLZXTray-withframework.exe` or `SteamLZXTray-noframework.exe`) from anywhere, such as the Desktop. A copy that is **not** at `%LOCALAPPDATA%\Programs\SteamLZXTray\SteamLZXTray.exe` never starts compressing. It only acts as the installer, and it never installs over a newer version:
-  - **If the app is already running** (2026.11.28.18 and later), the launched copy exchanges versions (and, from 2026.12.03.01, flavors) with it over the single-instance link (a per-user named pipe). If the launched copy is **newer** than both the running version and any update already pending, it copies and verifies itself into `%LOCALAPPDATA%\SteamLZXTray\updates\<version>\` and hands that to the running copy, then exits. The running copy installs it exactly like a downloaded update, without waiting for the window to close (a deliberate launch, like `--update`): it shows the window on the Status page, pauses, waits for the current file to finish, re-verifies and hands off. If an update is already pending, the higher version is kept. If the launched copy is the **same** version and the **same** flavor (withframework vs. noframework), the existing window just comes up. If it is the same version and the **other** flavor, that is treated like an upgrade: the running copy switches to the launched flavor after the current file. If it is **older**, the existing window comes up and a short notice says nothing was changed (the flavor is not switched either).
-  - **If an older build without the link is running** (2026.11.28.17 and earlier), or nothing is running, the launched copy compares itself with the installed exe: newer (or the same version and the other flavor) installs as below (a running copy is asked to exit and finishes its current file first), same flavor at the same or older version only brings up the existing app.
-  1. Signals a running instance, through a named event, to save its state and exit. It then waits, with **no time limit**, for that process to finish the current file and exit, logging every 30 seconds: a file already in a kernel compression call cannot be interrupted, and a huge file can take half an hour or more on a slow PC. An installed copy is killed only if it has used no CPU at all for 15 minutes (hung, not compressing). Copies running from anywhere else are never killed; you're asked to exit them from their tray menu.
-  2. Copies itself to the install path, retrying for up to 30 s while the file is locked. It writes `.new` first, then replaces the old exe.
-  3. Creates or overwrites the one Start Menu shortcut (`Steam LZX Tray.lnk`, on by default) and removes any stray `Steam LZX Tray*.lnk`. It never creates a desktop shortcut.
-  4. If Start with Windows is on, rewrites the single Run value `SteamLZXTray` to `"<install path>" --tray`.
-  5. Starts the installed copy, which shows an "Installed" or "Updated" balloon, then exits.
-- Running the same downloaded exe again re-installs it in place. Launching the installed exe a second time just opens the running instance's window.
-- **Uninstall** (Settings → Uninstall...): removes the Run value and the Start Menu shortcut, asks whether to keep your data, then exits (after the current file finishes). A hidden PowerShell waits, with no time limit, for the process to end and deletes the install folder, and the data folder too if you chose not to keep it. Files that are already compressed stay compressed and work normally.
-- Installer errors are shown in a message box and written to the log.
-- **Old binaries are cleaned up** about 20 seconds after every start (so right after an update) and after each "up to date" check: update folders for the running version or older (downloads, handoff installer copies, copies staged by a manual launch), the installer's `.new`/backup exes beside the installed one, and the native-library folders older builds extracted to `%TEMP%\.net\SteamLZXTray` (about 8 MB each). A self-contained build keeps its own unpack folder (identified by the bundle ID in the exe, else a loaded library path, else the newest folder). A noframework build needs no unpack folder, so every leftover folder under that path is removed (including after a switch from self-contained). Known leftover runtime files beside the installed exe (DLLs, `.deps.json`, `.runtimeconfig.json`, `createdump.exe`, and `runtimes`/`refs`/`.net` folders) are also removed for either flavor, so a switch in either direction leaves nothing stale; only those allowlisted patterns in the install directory are touched, never user data, settings, state, the skip list or logs. A staged update newer than the running version is kept, a folder still in use is skipped and retried, and the data folder is otherwise never touched.
-- **Data from a newer version**: the data folder holds `data-version.txt`, the newest app version that has run on it (a folder without it counts as older). The running app raises it at startup and never lowers it. If it names a version newer than the running one (for example after going back to an older exe), the app writes nothing to `settings.json`, `state.json`, `gamelog.json` or the skip list, and pauses all work. With automatic install on it looks for a release at least that new and installs it (without waiting for the window); otherwise, or if none exists, the Status page and a tray notification say which version to install. In a normal update the new version stamps the folder only after the old one has exited, so this never triggers by mistake.
-- **Automatic updates** (Settings → *Automatically install updates*, on by default):
-  - About 2 minutes after startup and then every 6 hours, the app lists GitHub releases (`/repos/bstone108/SteamLZXTray/releases`, unauthenticated, paginated as needed, one list per check) and picks the newest published release that is newer than the running version and that contains this flavor's exe. Drafts and prereleases are ignored.
-  - Automatic updates stay on the flavor already installed. A withframework build looks for `SteamLZXTray-withframework.exe`. A noframework build looks for `SteamLZXTray-noframework.exe`. If the newest release does not include that flavor's file, the updater walks older releases (still newer than the running version) until it finds one that does, and verifies the SHA256 against that release's `SHA256SUMS.txt`. If no newer release has the flavor's file, it falls back to the native installer (`SteamLZXTray.exe`) on the newest still-newer release. A candidate whose file is missing (404) or never matches its hash is skipped, and the next one is tried right away; it is remembered in `updates-skip.json` (by GitHub asset id, so a re-uploaded fix is tried again), so a broken release can't stall updates. An installer that reports it has nothing to install is remembered the same way and not relaunched until a newer release appears. To switch flavors, run the other exe yourself (see Install or update above). Older self-contained builds that only look up `SteamLZXTray.exe` get the installer, which then puts the right app in place.
-  - For the chosen release (a 4-part version newer than the running one, with this flavor's exe), it downloads that exe and `SHA256SUMS.txt` to `%LOCALAPPDATA%\SteamLZXTray\updates\<version>\` (resuming an interrupted download with a Range request; there is no total time limit, only a 2-minute limit on a connection that delivers nothing) and verifies the SHA256 of the matching filename in the sums file (staged). The staged copy is always saved as `SteamLZXTray.exe`. The handoff then runs in this order: wait for the main window to be closed; pause (no new queue items) and wait, with no time limit, for Windows to finish the current file; re-verify the staged exe; only then launch it with `--update`, which runs the normal installer silently: the already-paused instance exits at once, the exe is replaced and relaunched, and an "Updated" balloon appears. While paused for the update, the Status page's "Waiting for" and "Update" rows say it is waiting for the current file to finish; reopening the window keeps it on the Status page and does not cancel the update.
-  - If a staged update's handoff was started but never finished (the app was killed, the PC rebooted, the install failed), the next start does not resume any work on the old version: it re-verifies the staged copy and hands off first, and the new version carries on. A copy that fails verification is deleted and work resumes normally; one whose installer fails to start is retried after 30 minutes, and discarded after 3 failed attempts (the next check downloads it again).
-  - **`SteamLZXTray.exe --update`** (run from the install path) updates immediately: no 2-minute startup timer, no waiting for the window to close (it still pauses and waits for the current file to finish first, with the window held on Status), and it installs even if automatic install is off. If the app is already running, the new process just signals the running instance (single instance is kept) and exits; the running instance then checks GitHub, downloads, verifies the SHA256 and installs through the same handoff as above, minus the window wait (paused after the current file, then the installer starts, the old instance exits, the new one starts). If the app is not running, it starts and updates right away. Progress and the result go to the log (`--update: ...`). Run from any other location, `--update` keeps its older meaning: a silent install of that exe.
-  - If the hash doesn't match, the download is deleted and nothing is installed. If a silent update fails after the old copy stopped, the existing install is restarted.
-  - *Check for updates now* is on the Settings tab. With automatic install off, it asks before installing.
-  - The Status tab shows the current version and the result of the last check, and every step is logged.
+- **SteamLZXTray.exe** is the installer, and the one to download. It needs nothing but Windows. It checks whether the .NET 8 Desktop Runtime is already installed, downloads the matching app, and installs it.
+- **SteamLZXTray-withframework.exe** is the app with .NET included.
+- **SteamLZXTray-noframework.exe** is a smaller copy of the app. It needs the [.NET 8 Desktop Runtime](https://dot.net/v8) (x64).
 
-## What it does
-- **Finds libraries**: reads the Steam path from `HKCU\Software\Valve\Steam\SteamPath` (falls back to `HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath`), then parses `steamapps\libraryfolders.vdf` (new and old formats). Libraries on volumes that aren't NTFS, are read-only or networked, or are on a drive you've added to **Excluded drives** (empty by default) are listed as *Skipped* and never touched.
-- **Custom folders**: in Settings (or Add folder... on the Exclusion list tab), use Add/Remove to include non-Steam folders. Each top-level subfolder is one unit, plus one unit for loose files in the root. The same checks, idle gating, skip list and resume apply.
-- **Exclusion list**: a tab of currently installed Steam games (ACF present, StateFlags fully installed, install folder exists) and existing custom folders. Checkboxes apply instantly; there is no Save button. Only a click on the checkbox itself toggles a row, and nothing in the list is selectable or highlighted, so a stray click on a name cannot change anything. The list is an owner-drawn list with no selection that paints its own checkbox and the whole-row colours, because the standard checked list box ignores custom row colours. A checked game is skipped by every pass and is not counted in Status totals. Checking one only sets a **Pending** flag (the row turns red); the decompress tracker then starts immediately (it does not wait for the PC to be idle) at normal CPU and I/O priority as top priority, and checks or unpacks every file in the game (the skip list is ignored, in case a file was listed by mistake). Each file is asked of the WOF filter directly (`FSCTL_GET_EXTERNAL_BACKING`) because the listing hides the WOF tag, and a file counts as unpacked only after a second query says it is no longer WOF-backed (the delete call can report an error even when it worked). A running pass stops at the next file and saves its position. An explicit Pause still pauses decompression. When the job finishes, the row turns green (**Complete**), that game's skip-list entries are purged so a later recompress rechecks everything, and the worker returns to its usual background/low CPU and I/O priority. Unchecking clears that game's Pending and Complete flags (the row returns to the default look) **and immediately queues the game for normal compression**: its finished-game record is removed, and it joins the persisted queue (the one Steam updates use) in order. It runs at normal priority under the usual idle limits (no boost), walking every file with the real WOF query; if no pass is running, one starts for it right away (still idle-gated), otherwise it follows the current pass. The queue survives restarts. Pending work is kept across restarts. **Every item that is already checked when the app starts** (for example one checked under an older build) and is not already Complete is set to Pending on load: its row is red, it goes to the back of the Pending queue (so FIFO among pending, ahead of any compression), it preempts a running pass, and it turns green only after the decompression is verified. If files report WOF but none can be unpacked, the window title becomes `Steam LZX Tray <version> - Decompress stuck, reboot may fix` and the job stays Pending so a reboot can retry it. Uninstalled games and missing custom folders are removed from the list and from saved exclusions on startup and on a library rescan.
-- **Per-file walk**: games are walked one at a time, only those with `StateFlags == 4` (fully installed), in `steamapps\common\<installdir>`. For each file:
-  - Already WOF-compressed: skipped. Windows hides the WOF reparse tag from directory listings, `fsutil` and file attributes, so the app asks the WOF filter itself (`FSCTL_GET_EXTERNAL_BACKING`) for every file before compressing; a visible listing tag is only a fast path. This is what keeps a re-walk of an already-compressed game fast and stops it counting files twice.
-  - Smaller than the minimum size (default 4 KB), NTFS-compressed, encrypted, sparse, cloud placeholder, or another reparse point: skipped. Junctions and symlinks are never followed.
-  - Otherwise the file is opened **exclusively** (share none) and `FSCTL_SET_EXTERNAL_BACKING` is called with WOF_PROVIDER_FILE / LZX (it succeeds even on a file that is already backed, which is why the real query above comes first). A file counts as compressed only after a second `FSCTL_GET_EXTERNAL_BACKING` reports WOF with the LZX algorithm, and **bytes saved** is the real allocation before minus after (`GetCompressedFileSize`), not the logical size. A SET that cannot be verified is logged and not counted. Each game's log line shows files checked, compressed now, already compressed, and skipped.
-  - **In use** (sharing or lock violation): skipped for now, tried once more at the end of that game and again on the next pass. It is never skip-listed.
-  - **Not beneficial** (`ERROR_COMPRESSION_NOT_BENEFICIAL`, or no size reduction) or a hard failure: added to the **skip list** (path + size + mtime). The file isn't tried again until its size or mtime changes.
-  - **Timestamps are preserved**: the original created/accessed/modified times are written back after compressing.
-- **Idle gating**, checked before every file and samples every second:
-  - CPU load from other processes, with this app's own CPU subtracted (default max 50%).
-  - No game in the foreground: Steam's `RunningAppID != 0`, or the foreground process's exe is inside a Steam library or custom folder, or (optional, on by default) any fullscreen app. The lock screen, sign-in/UAC screens, screensavers and Windows shell windows never count; while the PC is locked or a screensaver is running, the CPU and drive limits are ignored and work runs (still at lowest priority).
-  - Disk throughput from **other processes** on the drive being compressed (default max 50 MB/s, configurable). It's read from the PDH counter `\LogicalDisk(X:)\Disk Bytes/sec` (English counter names, so it works on any Windows language) minus this app's own I/O. Existing `DriveThresholdMBps` values in `settings.json` are kept.
-  - After any wait, conditions must stay good for about 5 s before work resumes.
-- **Lowest priority**: the worker thread uses `THREAD_MODE_BACKGROUND_BEGIN` (very low I/O, low memory priority) plus `THREAD_PRIORITY_IDLE` plus EcoQoS (thread power throttling). Process I/O priority is set to Very Low. The UI thread stays normal.
-- **Passes survive restarts**: once a pass starts (scheduled, Steam-update-triggered, or Run Now), it stays in progress across exits, reboots and power loss. The pass type is saved too, including Run Now's "ignore the game log" override, along with the queued Steam updates and the pass-start snapshot of every Steam game's install state. On startup an unfinished pass resumes immediately, still idle-gated per file, and runs until it completes (the saved snapshot is reused, not retaken). If a resumed pass has no snapshot (for example it was started on an older build), that pass is fully reset once: the skip list and this-pass progress are cleared, a fresh snapshot is taken, and every game is walked again (the game log is kept but not used to skip games on that pass; per-game saved figures are kept and re-measured as each game is walked). Already-compressed files are still skipped quickly at the file level. The new snapshot prevents this reset from running again. Only then does the app go idle. New passes come only from the schedule, a detected Steam update, or Run Now. A scheduled time missed while the app was off starts one pass on next launch, never more than one.
-- **Resume after power loss**: the walk position (current unit plus last completed relative path) is saved at least every 2 s, and immediately after each in-use file. Saves are atomic: write a temp file, FlushFileBuffers, then ReplaceFile, which keeps a `.bak`. A truncated or corrupt `state.json` falls back to `.bak`.
-- **Game log**: after a game is fully walked with no in-use leftovers, its appid + buildid are recorded. Scheduled runs skip games whose buildid hasn't changed. Triggered runs walk every queued game even if the buildid is unchanged, so a verify or repair that rewrote files without bumping the buildid is still recompressed. Custom subfolders are recorded with a signature (latest mtime + file count) and skipped while it's unchanged.
-- **Triggers**:
-  - Schedule: daily at HH:mm, or every N hours, or manual only.
-  - **Watch for Steam updates** (checkbox): a FileSystemWatcher on each `steamapps\appmanifest_*.acf`, debounced 30 s (64 KB buffer). Each game's last known ACF state (buildid, LastUpdated, SizeOnDisk, StateFlags) is persisted so missed notifications can still be caught. It is updated only after that game is walked and compressed; a startup scan or live watcher hit only queues the game and does not write the cache. At startup, every appmanifest is scanned against that last known state (and against the pass-start snapshot if a pass is resuming) — the same compare as the end-of-pass scan — so games installed or updated while the app was closed are queued immediately, even if a pass will resume. Any fully installed game (StateFlags 4) that changed or is new is queued. The same full scan runs if the watcher reports an error (for example a buffer overflow). The first scan with no baseline records current state without queueing every game. Live watching stays on during a pass (when the checkbox is ticked) and detected games are added to the queue. At the start of every pass the app snapshots each game's ACF state and saves it with the resume state. When the pass finishes, every ACF is scanned and compared to both the pass-start snapshot and last known state; any fully installed game that changed or is new is queued. The Status tab's existing Queued Steam updates row shows the count.
-  - **Run Now**: walks everything and ignores the game log. The per-file check and skip list still apply.
-  - **Pause/Resume** is available from the window and the tray menu.
-- **Tray**: starts as a tray icon only. Left-click opens the Settings & Status window, and closing the window hides it back to the tray. The icon spins (12 frames, 80 ms) while compressing, shows an amber hourglass while waiting for idle, and is grey with pause bars when paused. The tooltip shows a short status. The right-click menu has Open / Run Now / Pause / Exit.
-- **Single instance**: launching it again just opens the running instance's window.
-- **Total** (Status tab, where "All time" used to be): **files currently WOF-LZX compressed** and **space saved**, both real and current. Each game has its own measured figure (the sum of logical size minus size on disk, `GetCompressedFileSize`, over the game's files that the real WOF query reports as LZX), and Total is the sum of those figures, so it cannot drift upward. A game is re-measured from scratch whenever it is walked (a first pass, a Steam update that replaced files, a full scan), and its figure is added to by verified per-file savings (allocation before minus after) in between. Excluded and uninstalled games count as 0, and an Exclusion list decompress that finishes sets that game to 0. Measuring only reads sizes and asks the WOF filter about files whose size on disk is below their logical size (no bulk directory-listing allocation shortcut is used: it was not verified to report WOF allocation, so every figure comes from per-file queries). There are no lifetime counters any more.
-- **Weekly full scan**: the last full scan date is saved in `state.json` (`LastFullScanDate`, an America/Chicago date, seeded as 2026-11-28 on upgrade). When a scheduled (daily) pass starts and 7 or more days have passed since that date, the pass is a **full scan**: every file of every non-excluded, fully installed game is walked, the finished-games record in the game log is ignored (the skip list is still honoured), and each game's saved figure is recounted exactly. When it finishes, `LastFullScanDate` is set to that day. A full scan survives restarts like any pass.
-- **Status tab**: short labelled rows (state, waiting reason, library, game, file, schedule, counts, savings, CPU and drive MB/s, version, live update-check progress). Long values and paths are shortened with an ellipsis; hover to see the full text. The library list is sized to its rows (1 to 5, then it scrolls) and the window height fits the tab.
-- **Library list**: Type, Path, FS, Games / folders, and Compressed (completed unit count only). Path fills leftover width so the list never needs a horizontal scrollbar; long paths are cut with an ellipsis. Counts are loaded from `gamelog.json` at startup and update live as each game or folder completes.
-- **Start with Windows** (checkbox, applies immediately): writes or removes the single value `HKCU\...\CurrentVersion\Run\SteamLZXTray = "<exe>" --tray`. It always points at the install path. The checkbox reflects the real registry state.
-- **Start Menu shortcut** (checkbox, on by default, saved in settings): creates or overwrites exactly one `Start Menu\Programs\Steam LZX Tray.lnk` pointing at the install path, and deletes any stray `Steam LZX Tray*.lnk` there. It never creates a desktop shortcut. The setting is re-applied on every start and every install.
+Run the file. The first run copies the app to `%LOCALAPPDATA%\Programs\SteamLZXTray`, adds a Start menu shortcut, turns on Start with Windows, and opens it in the tray.
 
-## Locations
-- Program: `%LOCALAPPDATA%\Programs\SteamLZXTray\SteamLZXTray.exe`
+## Day to day
 
-## Data (all in `%LOCALAPPDATA%\SteamLZXTray\`, kept across updates)
-| File | Purpose |
+The app lives in the system tray.
+
+- Left-click the icon to open the window. Closing the window hides it again. Right-click for **Open**, **Run Now**, **Pause** or **Resume**, and **Exit**.
+- The icon spins while it is compressing, shows an hourglass while it is waiting for the PC to be idle, and turns grey when you pause it. Hover the icon for a short status.
+- The **Status** page shows what it is doing: the library, game, and file, how much space is saved, and the last update check.
+- **Pause** stops after the current file. **Resume** continues. **Run Now** walks the library again, including games it already finished.
+- It waits when the PC is busy: high CPU, a busy drive, or a game or fullscreen app in front. A daily pass runs at 3:00 by default. If the PC was off then, it catches up the next time it starts. **Watch for Steam updates** is on, so a game Steam just installed or updated is compressed again.
+
+Settings you might change are on the **Settings** tab. Click **Save settings** for most of them. **Start with Windows** and the **Start Menu shortcut** apply as soon as you tick them.
+
+- Schedule: daily at a time, every few hours, or manual only.
+- **Watch for Steam updates**.
+- **Excluded drives**: drive letters to leave alone.
+- **Custom folders**: other folders to compress the same way. **Add** and **Remove** save right away.
+- How busy the PC can be before it waits, and the smallest file it will compress.
+
+On the **Exclusion list** tab, tick a game to skip it and unpack it. The row turns red while that runs, then green when it is done. Untick it to compress the game again. Only the checkbox itself changes a row.
+
+## Updates
+
+Updates install themselves. **Automatically install updates** is on. About two minutes after startup, and then every six hours, it looks for a newer release, checks the download, and installs it after the current file finishes. **Check for updates now** is on the Settings tab. If automatic install is off, it asks before installing.
+
+It stays on the kind of build you already have (with .NET included, or using the runtime already on the PC). To switch, run the other download.
+
+## Uninstall
+
+**Settings → Uninstall...** removes the Start with Windows entry, the Start menu shortcut, and the program folder, then closes the app. It asks whether to keep your settings and logs. Files that are already compressed stay compressed and keep working.
+
+To unpack a game, tick it on the Exclusion list. You do not have to verify the game in Steam.
+
+## Files and folders
+
+The program is `%LOCALAPPDATA%\Programs\SteamLZXTray\SteamLZXTray.exe`.
+
+Your data stays in `%LOCALAPPDATA%\SteamLZXTray\` and is kept when the app updates:
+
+| File | What it is for |
 |---|---|
-| `settings.json` (+`.bak`) | settings (including excluded games, custom folders, and the Start Menu shortcut on/off) |
-| `state.json` (+`.bak`) | resume position, run stats, queued update triggers, Exclusion list Pending/Complete flags, pass-start game snapshot, last-known ACF state, per-game saved figures (Total), last full scan date, data baseline |
-| `gamelog.json` (+`.bak`) | compressed games (library+appid → buildid) and custom-folder signatures |
-| `skiplist` | append-only, fsync'd per line: `size|mtime|reason|path` |
-| `logs\SteamLZXTray.log` | rotates at 2 MB, keeps 5 |
-| `updates\<version>\` | verified auto-update downloads (old ones are cleaned up) |
+| `settings.json` (and `.bak`) | Your settings, including excluded games, custom folders, and whether the Start Menu shortcut is on. |
+| `state.json` (and `.bak`) | Where a pass stopped, this run's stats, queued Steam updates, Exclusion list pending and complete flags, the snapshot of games at the start of the pass, the last known Steam install state, space saved per game, the last full-scan date, and the data baseline. |
+| `gamelog.json` (and `.bak`) | Games already compressed (library path and app id, with the Steam build id) and a signature for each custom folder (newest file time and file count). |
+| `skiplist` | Files that did not shrink, or that failed. Each line is `size\|mtime\|reason\|path`. A file is left alone until its size or modified time changes. |
+| `logs\SteamLZXTray.log` | The log. It rotates at 2 MB and keeps 5 older files. |
+| `updates\<version>\` | Update downloads that have been checked. Older copies are removed. |
 
-## Caveats
-- **Steam updates and verifies rewrite files uncompressed.** Turn on *Watch for Steam updates* (or rely on the schedule) to recompress them.
-- **Anti-cheat**: some anti-cheat titles may object to WOF-compressed binaries. Check those games on the Exclusion list tab so they are skipped and decompressed automatically (you don't have to verify them in Steam).
-- **DirectStorage** games aren't detected or excluded in this build. Compression works, but decompression costs CPU when the game loads assets.
-- A very large file is compressed in a single kernel call, so idle checks happen between files, not mid-file.
-- Drive-busy detection subtracts this app's own I/O, using the larger of the process I/O counters and the bytes it knows it read and wrote. That's an approximation: cached reads and WOF writes may be attributed differently.
-- **Excluded drives** is empty by default, so every compatible drive is processed. Add drive letters in Settings to keep the tool off them.
-- The installer compares paths with a case-insensitive full-path match. Launching through an 8.3 short path or a symlinked folder would be treated as "not installed" and simply re-install.
-- Very old test builds (0.1.0-test) don't know the installer's exit signal. If one is still running, the installer asks you to exit it from its tray menu first.
+## Things to know
 
-## Versioning and releases
-- **Upgrade baseline (2026.11.28.11)**: builds before .11 could not see WOF compression (the filter hides its reparse tag), re-compressed already-compressed files, counted them as new savings and mis-decompressed. The first start of .11 or newer on an older `state.json` (`DataBaseline` below 1) therefore resets what those builds may have gotten wrong, once, and then starts a full scan immediately:
-  - reset: the saved-space and lifetime counters; the game log (finished-game records in `gamelog.json`); the skip list; every Exclusion list **Complete** flag and the stuck warning (all checked games go back to **Pending** and are re-verified with the real WOF query); any in-progress pass, queued Steam-update triggers and the legacy reset flag.
-  - kept: all settings (`settings.json`), the Exclusion list's checked set, Start with Windows, the Start Menu shortcut and other preferences, the last known Steam game state, and the run log.
-- **Migration rule** (`src/StateMigrations.cs`): version-gated migrations reset only what is truly needed, meaning state an older build actually got wrong, never a blanket wipe. Every reset in the registry is justified in a comment, and settings and the Exclusion list's checked set are never touched.
-- Versions are `YYYY.MM.DD.BB`: the **America/Chicago** date plus the build number for that day, every part zero-padded (for example `2026.11.26.01`, then `.02`). A new number is used only when a release is cut.
-- `VERSION.txt` holds the current release version. `scripts/next-version` prints the next one from the Chicago date and existing tags; `--write` also updates `VERSION.txt`.
-- **Releases are built only from tags.** Pushing a tag `v2026.11.26.01` runs `.github/workflows/release.yml` on `windows-latest`. Every release publishes the native installer `SteamLZXTray.exe`, `SteamLZXTray-withframework.exe`, `SteamLZXTray-noframework.exe`, `SHA256SUMS.txt`, `SteamLZXTray-<version>-win-x64-withframework.zip` and `SteamLZXTray-<version>-win-x64-noframework.zip`. Current app builds auto-update directly to their own flavor's file (listing releases and crawling to an older still-newer one if the latest is missing it). They only download and run the installer if no newer release has a usable copy of that flavor's file. A version older than the running copy is never installed. Pushes and PRs don't build. A manual *workflow_dispatch* on a branch builds an artifact and does not publish; dispatch on a tag also publishes. The tag-push run can take several minutes to appear; wait for it before dispatching, and push the tag in its own `git push` (after the commit) so the event is a tag push. If a late tag-push run finds the release already published, it leaves it alone.
-- The app shows the full tag version (InformationalVersion, e.g. `2026.11.26.01`). The Win32 file version drops leading zeros (`2026.11.26.1`) because each part is limited to 65535.
-- To cut a release:
-  ```
-  v=$(scripts/next-version --write)
-  git commit -am "Release $v" && git push
-  git tag "v$v" && git push origin "v$v"
-  ```
+- Steam updates and **Verify integrity of game files** write files back uncompressed. With **Watch for Steam updates** on (the default), or on the next scheduled pass, they are compressed again.
+- Some anti-cheat games may object to compressed program files. Tick those games on the Exclusion list. They are skipped and unpacked. You do not have to verify them in Steam.
+- DirectStorage games are not detected or left out. Compression still works, but the game uses more CPU when it loads.
+- A very large file is compressed in one step. The app only checks whether the PC is idle between files, not in the middle of a file.
+- The "drive busy" pause is an estimate of other programs' disk use on that drive. It leaves out this app and the Windows system process, which is where the compression writes show up. Disk use on another drive, or reads served from cache, can make that number a little off.
+- **Excluded drives** is empty by default, so every compatible drive is included. Add drive letters in Settings to leave a drive alone.
+- The installer matches the full path and ignores letter case. Starting it through an old 8.3 short name, or through a linked folder, looks like a different place, so it installs again.
+- A very old test build (0.1.0-test) does not notice the installer's request to quit. If one is still running, exit it from its tray menu. The installer will ask.
 
-## Building locally
-Requires the .NET 8 SDK (it builds on Windows or Linux; `EnableWindowsTargeting` is set). The version comes from `VERSION.txt` unless you pass `-p:AppVersion=...`:
+## Build from source
+
+You need the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0). The project builds on Windows or Linux.
 
 ```
-# withframework / self-contained (default; bundles the .NET 8 runtime)
 dotnet publish src/SteamLZXTray.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:AppFlavor=withframework -o publish
+```
 
-# noframework (smaller; needs the .NET 8 Desktop Runtime to run)
+That writes the self-contained app to `publish/SteamLZXTray.exe`. For the smaller build, which needs the .NET 8 Desktop Runtime to run:
+
+```
 dotnet publish src/SteamLZXTray.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:AppFlavor=noframework -o publish-noframework
-
-
-# native installer (MinGW-w64; CI uses MSVC with a static CRT on windows-latest)
-# produces SteamLZXTray.exe and checks it has no .NET or VC-redist imports
-make -C installer VER=$(tr -d '\n' < VERSION.txt)
-```
-
-Quick checks for state/settings file compatibility, the VDF parser and formatting (plain console app, no packages, runs on Linux too):
-
-```
-dotnet run --project tests/SteamLZXTray.Tests
 ```
 
 ## License
+
 MIT. See [LICENSE](LICENSE).
