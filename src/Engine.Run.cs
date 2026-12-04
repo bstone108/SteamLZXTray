@@ -64,10 +64,10 @@ internal sealed partial class Engine
         if (MustPark) Park();
         if (_stop) return;
         Thread.Sleep(3000); // let library discovery + sampler warm up
-        if (_state.ActiveRun == RunKind.None)
-            RunGuarded("Startup ACF scan", () => ScanSteamManifests("Startup"));
-        else
-            Log.Write("Startup ACF scan skipped (a pass is already in progress; the pass snapshot and end-of-pass full scan will cover updates).");
+        // Always run the same ACF compare as the end-of-pass scan (last-known state, and the pass-start snapshot
+        // if a pass is resuming), so games installed or updated while the app was closed are queued immediately.
+        // This is the only startup scan; it is not skipped when a pass will resume, and it is not followed by a second scan.
+        RunGuarded("Startup ACF scan", () => ScanSteamManifests("Startup", allowDuringPass: true));
         // Games with no measured figure yet (after the baseline upgrade, a new game) get measured once. A pass in
         // progress or a requested full scan measures its own games.
         if (_state.ActiveRun == RunKind.None && !_state.RunFullScanNow)

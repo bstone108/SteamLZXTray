@@ -192,12 +192,16 @@ internal sealed partial class Engine
     }
 
     /// <summary>
-    /// Full ACF scan against last known state (startup, watcher buffer overflow, watching turned on, or the
-    /// post-pass re-check). Skipped when a pass is in progress; the end-of-pass scan covers that.
-    /// The first run with no baseline records current state without queueing every game.
+    /// Full ACF scan against last known state and, when a pass-start snapshot exists, against that too (the same
+    /// compare as the end-of-pass scan). Used at startup, on a watcher buffer overflow, when watching is turned on,
+    /// and as the post-pass re-check. The first run with no baseline records current state without queueing every game.
     /// </summary>
     /// <param name="quietIfUnchanged">Skip the "none changed" log line (used for the post-pass re-check).</param>
-    private void ScanSteamManifests(string reason, bool quietIfUnchanged = false)
+    /// <param name="allowDuringPass">
+    /// Startup sets this so games that changed while the app was closed are queued even if a pass will resume.
+    /// Other callers leave it false; a pass in progress is left to the end-of-pass scan.
+    /// </param>
+    private void ScanSteamManifests(string reason, bool quietIfUnchanged = false, bool allowDuringPass = false)
     {
         lock (_scanLock)
         {
@@ -206,34 +210,37 @@ internal sealed partial class Engine
                 if (!quietIfUnchanged) Log.Write($"{reason} ACF scan skipped (Watch for Steam updates is off).");
                 return;
             }
-            if (PassActive)
+            if (!allowDuringPass && PassActive)
             {
                 Log.Write($"{reason} ACF scan skipped (a pass is in progress; the end-of-pass full scan will cover updates).");
                 return;
             }
 
             var current = CaptureSteamSnapshot(Settings);
+            Dictionary<string, SteamGameState>? start = null;
             Dictionary<string, SteamGameState>? known;
             lock (_lock)
             {
-                if (_state.ActiveRun != RunKind.None)
+                if (!allowDuringPass && _state.ActiveRun != RunKind.None)
                 {
                     Log.Write($"{reason} ACF scan skipped (a pass is in progress; the end-of-pass full scan will cover updates).");
                     return;
                 }
+                if (_state.HasPassStartSnapshot)
+                    start = new Dictionary<string, SteamGameState>(_state.PassStartSnapshot, StringComparer.OrdinalIgnoreCase);
                 known = _state.HasLastKnownSteamState
                     ? new Dictionary<string, SteamGameState>(_state.LastKnownSteamState, StringComparer.OrdinalIgnoreCase)
                     : null;
             }
 
-            if (known == null)
+            if (known == null && start == null)
             {
                 RememberSteamState(current);
                 Log.Write($"{reason} ACF scan: recorded {current.Count} game(s) as last known state (no prior baseline).");
                 return;
             }
 
-            var queued = QueueChangedGames(current, passSnapshot: null, known, reason + " scan");
+            var queued = QueueChangedGames(current, start, known, reason + " scan");
             RememberSteamState(current);
             if (queued.Count > 0)
             {
