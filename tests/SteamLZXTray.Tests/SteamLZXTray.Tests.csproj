@@ -25,6 +25,7 @@
     <Compile Include="../../src/InstanceLink.cs" Link="src/InstanceLink.cs" />
     <Compile Include="../../src/LaunchPolicy.cs" Link="src/LaunchPolicy.cs" />
     <Compile Include="../../src/Flavors.cs" Link="src/Flavors.cs" />
+    <Compile Include="../../src/ReleaseCrawl.cs" Link="src/ReleaseCrawl.cs" />
     <Compile Include="../../src/SteamUpdateQueue.cs" Link="src/SteamUpdateQueue.cs" />
     <Compile Include="../../src/LeftoverCleanup.cs" Link="src/LeftoverCleanup.cs" />
     <Compile Include="../../src/Vdf.cs" Link="src/Vdf.cs" />

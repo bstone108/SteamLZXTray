@@ -40,16 +40,17 @@ jobs:
           "fileversion=$file" >> $env:GITHUB_OUTPUT
           Write-Host "Version $v (file version $file)"
 
-      - name: Publish (win-x64, self-contained and noframework, single file)
+      - name: Publish (win-x64, withframework and noframework, single file)
         shell: pwsh
         run: |
           $ver = '${{ steps.ver.outputs.version }}'
           dotnet publish src/SteamLZXTray.csproj -c Release -r win-x64 --self-contained true `
-            -p:PublishSingleFile=true -p:AppVersion=$ver -o publish
+            -p:PublishSingleFile=true -p:AppFlavor=withframework -p:AppVersion=$ver -o publish
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path publish/SteamLZXTray.exe)) { throw "SteamLZXTray.exe not produced" }
           $pv = (Get-Item publish/SteamLZXTray.exe).VersionInfo
           Write-Host "SC ProductVersion=$($pv.ProductVersion) FileVersion=$($pv.FileVersion) Comments=$($pv.Comments)"
+          if ($pv.Comments -notmatch 'withframework') { throw "withframework exe Comments should stamp flavor=withframework, got: $($pv.Comments)" }
 
           dotnet publish src/SteamLZXTray.csproj -c Release -r win-x64 --self-contained false `
             -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false -p:AppFlavor=noframework -p:AppVersion=$ver -o publish-noframework
@@ -59,30 +60,49 @@ jobs:
           Write-Host "FDD ProductVersion=$($fv.ProductVersion) FileVersion=$($fv.FileVersion) Comments=$($fv.Comments)"
           if ($fv.Comments -notmatch 'noframework') { throw "noframework exe Comments should stamp flavor=noframework, got: $($fv.Comments)" }
 
+      - name: Build native installer
+        shell: pwsh
+        run: |
+          $v = '${{ steps.ver.outputs.version }}'
+          New-Item -ItemType Directory -Force dist-release | Out-Null
+          & ./installer/build-win.ps1 -Version $v -Out (Join-Path (Get-Location) 'dist-release/SteamLZXTray.exe')
+
       - name: Package
         id: pkg
         shell: pwsh
         run: |
           $v = '${{ steps.ver.outputs.version }}'
           New-Item -ItemType Directory -Force dist-release | Out-Null
-          Copy-Item publish/SteamLZXTray.exe dist-release/SteamLZXTray.exe
+          if (-not (Test-Path dist-release/SteamLZXTray.exe)) { throw "native installer SteamLZXTray.exe is missing" }
+          # App flavors keep their own names. SteamLZXTray.exe is the native installer (built in the previous
+          # step), published on every release. SteamLZXTray-framework.exe is a byte-identical copy of
+          # noframework so 2026.12.03.01–.04 updaters that look that name up on /releases/latest still work.
+          Copy-Item publish/SteamLZXTray.exe dist-release/SteamLZXTray-withframework.exe
           Copy-Item publish-noframework/SteamLZXTray.exe dist-release/SteamLZXTray-noframework.exe
-          $zipName = "SteamLZXTray-$v-win-x64.zip"
+          Copy-Item publish-noframework/SteamLZXTray.exe dist-release/SteamLZXTray-framework.exe
+          $zipWf = "SteamLZXTray-$v-win-x64-withframework.zip"
           $zipNf = "SteamLZXTray-$v-win-x64-noframework.zip"
-          New-Item -ItemType Directory -Force zipstage, zipstage-nf | Out-Null
-          Copy-Item publish/SteamLZXTray.exe, README.md, LICENSE zipstage/
-          Compress-Archive -Path zipstage/* -DestinationPath "dist-release/$zipName" -Force
+          New-Item -ItemType Directory -Force zipstage-wf, zipstage-nf | Out-Null
+          Copy-Item dist-release/SteamLZXTray-withframework.exe zipstage-wf/SteamLZXTray-withframework.exe
+          Copy-Item README.md, LICENSE zipstage-wf/
+          Compress-Archive -Path zipstage-wf/* -DestinationPath "dist-release/$zipWf" -Force
           Copy-Item dist-release/SteamLZXTray-noframework.exe zipstage-nf/SteamLZXTray-noframework.exe
           Copy-Item README.md, LICENSE zipstage-nf/
           Compress-Archive -Path zipstage-nf/* -DestinationPath "dist-release/$zipNf" -Force
           Push-Location dist-release
-          $lines = Get-ChildItem SteamLZXTray.exe, SteamLZXTray-noframework.exe, $zipName, $zipNf | ForEach-Object {
+          $lines = Get-ChildItem SteamLZXTray-withframework.exe, SteamLZXTray.exe, SteamLZXTray-noframework.exe, SteamLZXTray-framework.exe, $zipWf, $zipNf | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
           }
           [IO.File]::WriteAllText("$PWD/SHA256SUMS.txt", (($lines -join "`n") + "`n"))
           Get-Content SHA256SUMS.txt
+          $nfHash = (Get-FileHash SteamLZXTray-noframework.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $legacyHash = (Get-FileHash SteamLZXTray-framework.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($nfHash -ne $legacyHash) { throw "noframework and legacy framework alias must be identical, got $nfHash vs $legacyHash" }
+          $wfHash = (Get-FileHash SteamLZXTray-withframework.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash SteamLZXTray.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($wfHash -eq $exeHash) { throw "SteamLZXTray.exe must be the native installer, not a copy of withframework" }
           Pop-Location
-          "zip=$zipName" >> $env:GITHUB_OUTPUT
+          "zipwf=$zipWf" >> $env:GITHUB_OUTPUT
           "zipnf=$zipNf" >> $env:GITHUB_OUTPUT
 
       - name: Upload build artifact
@@ -106,11 +126,13 @@ jobs:
             Write-Host "Release $tag already exists; leaving it as-is."
             exit 0
           }
-          $notes = "Steam LZX Tray $v`n`nWindows 10/11 x64, unsigned. Two single-file builds:`n`n- SteamLZXTray.exe — self-contained (the .NET 8 runtime is bundled; nothing else to install). Older builds auto-update to this file.`n- SteamLZXTray-noframework.exe — smaller copy that uses the .NET 8 Desktop Runtime already on the PC (Windows Desktop Runtime x64, from https://dot.net/v8). If the runtime is missing, the .NET host shows its own prompt.`n`nAutomatic updates stay on the flavor you already have. To switch, run the other exe yourself (same version or newer). An older copy is never installed over a newer one.`n`nRun the exe once: it installs itself to %LOCALAPPDATA%\Programs\SteamLZXTray and starts in the tray.`n`nVerify with SHA256SUMS.txt."
+          $notes = "Steam LZX Tray $v`n`nWindows 10/11 x64, unsigned.`n`n- SteamLZXTray.exe — native installer (nothing needed but Windows). A status window shows each step and closes when the handoff is done. It detects the .NET 8 Desktop Runtime, downloads the lite or full app, verifies it, and installs it. Use this if you are not sure which build you need. Older self-contained copies that look up SteamLZXTray.exe as their update also get this installer.`n- SteamLZXTray-withframework.exe — self-contained app (the .NET 8 runtime is bundled; nothing else to install).`n- SteamLZXTray-noframework.exe — smaller app that uses the .NET 8 Desktop Runtime already on the PC (Windows Desktop Runtime x64, from https://dot.net/v8). SteamLZXTray-framework.exe is the same bytes, for older noframework updaters.`n`nCurrent app builds auto-update directly to their own flavor's file (they list releases and crawl to an older still-newer one if the latest is missing it). They only fall back to the installer if no newer release has that flavor's file. To switch flavors, run the other exe yourself (same version or newer). An older copy is never installed over a newer one.`n`nRun an app exe or the installer once: it installs to %LOCALAPPDATA%\Programs\SteamLZXTray and starts in the tray.`n`nVerify with SHA256SUMS.txt."
           gh release create "$tag" `
             dist-release/SteamLZXTray.exe `
+            dist-release/SteamLZXTray-withframework.exe `
             dist-release/SteamLZXTray-noframework.exe `
+            dist-release/SteamLZXTray-framework.exe `
             dist-release/SHA256SUMS.txt `
-            "dist-release/${{ steps.pkg.outputs.zip }}" `
+            "dist-release/${{ steps.pkg.outputs.zipwf }}" `
             "dist-release/${{ steps.pkg.outputs.zipnf }}" `
             --title "Steam LZX Tray $v" --notes "$notes" --verify-tag

@@ -8,15 +8,20 @@ using System.Text.Json;
 namespace SteamLZXTray;
 
 /// <summary>
-/// Background auto-update from GitHub Releases (latest, non-draft, non-prerelease).
-/// Downloads this build's flavor of the exe (SteamLZXTray.exe or SteamLZXTray-noframework.exe) plus SHA256SUMS.txt, verifies and stages them, then runs an <see cref="UpdateHandoff"/>:
-/// wait for the window to close, pause after the current file, and only then launch the staged exe with --update
-/// (installer mode), which stops this already-paused instance, replaces the exe and relaunches.
+/// Background auto-update from GitHub Releases.
+/// Lists published releases (paginated as needed, newest first) and picks the newest one that is newer than this
+/// version and that contains this flavor's exe (current name, then aliases) plus SHA256SUMS.txt. If no newer release
+/// has the flavor's file, falls back to the native installer (SteamLZXTray.exe) on the newest still-newer release that
+/// has it; that installer then picks the right build and continues the handoff. A version older than or equal to this
+/// one is never chosen. Drafts and prereleases are skipped. Downloads that exe and SHA256SUMS.txt, verifies and stages
+/// them, then runs an <see cref="UpdateHandoff"/>: wait for the window to close, pause after the current file, and only
+/// then launch the staged exe with --update (installer mode), which stops this already-paused instance, replaces the
+/// exe and relaunches.
 /// A handoff that was started but never finished (killed, reboot) is resumed at the next start before any work runs.
 /// </summary>
 internal sealed class Updater : IDisposable
 {
-    public const string LatestUrl = "https://api.github.com/repos/bstone108/SteamLZXTray/releases/latest";
+    public const string ReleasesUrl = ReleaseCrawl.ReleasesUrl;
     private static readonly TimeSpan FirstDelay = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan Interval = TimeSpan.FromHours(6);
     private static readonly TimeSpan RetryAfterFailedLaunch = TimeSpan.FromMinutes(30);
@@ -190,44 +195,38 @@ internal sealed class Updater : IDisposable
         {
             SetProgress("checking GitHub...");
             using var http = NewClient();
-            using var resp = await http.GetAsync(LatestUrl);
-            if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) { SetResult("no published release yet"); return null; }
-            if (!resp.IsSuccessStatusCode) { SetResult($"GitHub API returned {(int)resp.StatusCode} {resp.ReasonPhrase}"); return null; }
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-            var root = doc.RootElement;
-            if ((root.TryGetProperty("draft", out var dr) && dr.ValueKind == JsonValueKind.True) ||
-                (root.TryGetProperty("prerelease", out var pr) && pr.ValueKind == JsonValueKind.True))
-            { SetResult("latest release is a draft/prerelease; ignored"); return null; }
-
-            string tag = root.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "";
-            var remote = Versions.Parse(tag);
-            var local = RunningVersion;
-            if (remote == null) { SetResult($"latest tag '{tag}' is not a 4-part version; ignored"); return null; }
-            if (remote <= local) { SetResult($"up to date ({AppInfo.Version}; latest {tag})"); CleanupLeftovers(); return null; }
-            if (RequiredVersion is Version need && remote < need)
-            { SetResult($"latest release {tag} is older than {Versions.Format(need)}, which the data needs; not installing"); return null; }
-
-            string? exeName = null, exeUrl = null, sumsUrl = null;
-            var assetNames = new List<string>();
-            var assetUrls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
-                foreach (var a in assets.EnumerateArray())
-                {
-                    string name = a.TryGetProperty("name", out var nm) ? nm.GetString() ?? "" : "";
-                    string url = a.TryGetProperty("browser_download_url", out var u) ? u.GetString() ?? "" : "";
-                    if (name.Length == 0) continue;
-                    assetNames.Add(name);
-                    assetUrls[name] = url;
-                    if (name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) sumsUrl = url;
-                }
-            exeName = Flavors.PickReleaseExe(AppInfo.Flavor, assetNames);
-            if (exeName == null || !assetUrls.TryGetValue(exeName, out exeUrl) || string.IsNullOrEmpty(exeUrl) || sumsUrl == null)
+            var listed = new List<ReleaseAssetList>();
+            string? listUrl = ReleasesUrl;
+            while (listUrl != null)
             {
+                using var resp = await http.GetAsync(listUrl);
+                if (listed.Count == 0 && resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+                { SetResult("no published release yet"); return null; }
+                if (!resp.IsSuccessStatusCode)
+                { SetResult($"GitHub API returned {(int)resp.StatusCode} {resp.ReasonPhrase}"); return null; }
+                listed.AddRange(ReleaseCrawl.ParsePage(await resp.Content.ReadAsStringAsync()));
+                listUrl = ReleaseCrawl.NextPageUrl(resp.Headers);
+            }
+
+            var local = RunningVersion;
+            var pick = ReleaseCrawl.Pick(listed, local, AppInfo.Flavor, RequiredVersion);
+            if (pick == null)
+            {
+                bool anyPublished = listed.Exists(r => !r.Draft && !r.Prerelease && r.Version != null);
+                if (!anyPublished) { SetResult("no published release yet"); return null; }
+                bool anyNewer = listed.Exists(r => !r.Draft && !r.Prerelease && r.Version is Version v && v > local);
+                if (!anyNewer) { SetResult($"up to date ({AppInfo.Version})"); CleanupLeftovers(); return null; }
                 string wanted = string.Join(" or ", Flavors.ReleaseExeNames(AppInfo.Flavor));
-                SetResult($"{tag} is newer but its {wanted} / SHA256SUMS assets are incomplete; skipped");
+                if (RequiredVersion is Version need)
+                    SetResult($"no release at least {Versions.Format(need)} has {wanted} or the installer / SHA256SUMS; not installing");
+                else
+                    SetResult($"newer release(s) exist but none include {wanted} or the installer / SHA256SUMS; skipped");
                 return null;
             }
 
+            string tag = pick.Tag;
+            if (Flavors.IsInstallerAsset(pick.ExeName))
+                Log.Write($"Update: no {string.Join(" or ", Flavors.ReleaseExeNames(AppInfo.Flavor))} on any newer release; falling back to the installer on {tag}.");
             if (!(_host.AutoInstallAllowed || forceInstall))
             {
                 SetResult($"update available: {tag} (automatic install is off)");
@@ -235,7 +234,7 @@ internal sealed class Updater : IDisposable
                 return tag;
             }
 
-            var staged = await DownloadAndVerify(http, tag, exeName, exeUrl, sumsUrl);
+            var staged = await DownloadAndVerify(http, tag, pick.ExeName, pick.ExeUrl, pick.SumsUrl);
             if (staged != null) OfferHandoff(staged, skipWindowWait: forceInstall || RequiredVersion != null);
             return tag;
         }

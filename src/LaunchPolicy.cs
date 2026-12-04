@@ -10,7 +10,7 @@ internal enum LaunchDecision
     Older,
     /// <summary>
     /// Same version (or the pending update's version) but the other flavor, launched on purpose: install it the same way
-    /// as an upgrade, so a self-contained install can become noframework and the other way around. Never used
+    /// as an upgrade, so a withframework install can become noframework and the other way around. Never used
     /// when the launched copy's version is lower.
     /// </summary>
     SwitchFlavor,

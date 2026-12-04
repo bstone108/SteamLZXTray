@@ -25,10 +25,10 @@
     <Product>Steam LZX Tray</Product>
     <Company>Brandon</Company>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <!-- Default is self-contained. A noframework (runtime-dependent) publish passes SelfContained=false (and, if needed, AppFlavor=noframework). AppFlavor=framework is still accepted as the same flavor. -->
+    <!-- Default is withframework (self-contained). A noframework publish passes SelfContained=false (and, if needed, AppFlavor=noframework). AppFlavor=selfcontained and AppFlavor=framework are still accepted as the same flavors. -->
     <SelfContained Condition="'$(SelfContained)' == ''">true</SelfContained>
     <AppFlavor Condition="'$(AppFlavor)' == '' and '$(SelfContained)' == 'false'">noframework</AppFlavor>
-    <AppFlavor Condition="'$(AppFlavor)' == ''">selfcontained</AppFlavor>
+    <AppFlavor Condition="'$(AppFlavor)' == ''">withframework</AppFlavor>
     <DefineConstants Condition="'$(AppFlavor)' == 'noframework' or '$(AppFlavor)' == 'framework'">$(DefineConstants);FRAMEWORK_DEPENDENT</DefineConstants>
     <!-- Stamped into FileVersionInfo.Comments so a running copy can read another exe's flavor without loading it. -->
     <Description>flavor=$(AppFlavor)</Description>
