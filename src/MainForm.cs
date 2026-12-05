@@ -147,6 +147,7 @@ internal sealed partial class MainForm : Form
         };
 
         _engine.LibrariesChanged += () => { if (IsHandleCreated) BeginInvoke(new Action(() => { RefreshLibraries(); RefreshGameList(); })); };
+        _engine.GameListChanged += () => { if (IsHandleCreated) BeginInvoke(new Action(RefreshGameList)); };
         DpiChanged += (_, _) => { ApplyDpiSizes(); _lastLibRows = -1; QueueFitLibraryList(); };
         ApplyDpiSizes();
         _timer.Tick += (_, _) => RefreshStatus();

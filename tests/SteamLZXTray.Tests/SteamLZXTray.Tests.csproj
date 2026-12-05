@@ -12,6 +12,7 @@
     <Compile Include="../../src/AppSettings.cs" Link="src/AppSettings.cs" />
     <Compile Include="../../src/AtomicJson.cs" Link="src/AtomicJson.cs" />
     <Compile Include="../../src/Fmt.cs" Link="src/Fmt.cs" />
+    <Compile Include="../../src/ExclusionListSync.cs" Link="src/ExclusionListSync.cs" />
     <Compile Include="../../src/GameListRows.cs" Link="src/GameListRows.cs" />
     <Compile Include="../../src/GameLog.cs" Link="src/GameLog.cs" />
     <Compile Include="../../src/Log.cs" Link="src/Log.cs" />

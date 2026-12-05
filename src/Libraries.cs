@@ -400,19 +400,3 @@ internal static class LibraryDiscovery
         return list;
     }
 }
-
-/// <summary>An installed Steam game or existing custom folder that can be excluded.</summary>
-internal sealed class ExcludableItem
-{
-    public string Key = "";
-    public string DisplayName = "";
-    public string Root = "";
-    public string VolumeRoot = "";
-    public string LibraryPath = "";
-    public bool Excluded;
-    /// <summary>Checked and waiting for (or mid) decompression; Exclusion list row is red.</summary>
-    public bool Pending;
-    /// <summary>Decompress job finished; Exclusion list row is green.</summary>
-    public bool Complete;
-    public override string ToString() => DisplayName;
-}

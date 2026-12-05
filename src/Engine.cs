@@ -30,6 +30,13 @@ internal sealed partial class Engine : IDisposable
 
     public event Action? LibrariesChanged;
 
+    /// <summary>
+    /// Exclusion-list Pending/Complete changed, or the decompress-stuck flag was saved.
+    /// The open list repaints from <see cref="GetGameListItems"/>. This is not a library rescan.
+    /// Raised on the worker or the UI thread; handlers must not call back into the engine synchronously.
+    /// </summary>
+    public event Action? GameListChanged;
+
     public Engine(AppSettings settings)
     {
         _settings = settings;

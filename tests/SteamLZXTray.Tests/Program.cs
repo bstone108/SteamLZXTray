@@ -49,6 +49,7 @@ var tests = new (string Name, Action Body)[]
     ("Shared install: one walk, every app id marked, and every status total counts the folder once", SharedInstallCountsOnce),
     ("Soundtrack, workshop and sourcemods are discovered; download, temp and shader cache are not", InstalledContentRoots),
     ("Exclusion list: one shared folder ticks and unticks together", SharedExclusionToggle),
+    ("Exclusion list: pending decompress completing notifies the UI and the shared folder reports Complete", PendingDecompressCompleteNotifies),
     ("Mid-pass: flags 68 and a finished workshop change are queued; a running update is not", MidPassNewInstallAndWorkshop),
     ("Baseline 2 catch-up queues only missing units, marks shared apps done, and leaves the schedule alone", BaselineCatchUp),
     ("ACF cache: startup and watcher queuing leave last-known state unchanged; it updates only after the game is processed", SteamAcfCacheOnlyAfterProcessing),
@@ -1070,6 +1071,81 @@ static void SharedExclusionToggle()
     Check(InstallLayout.CanonicalKey(apps, "L|420") == "L|220", "the folder is queued once, on the canonical app");
     InstallLayout.ToggleExclusion(apps, rows, "L|220", false);
     Check(rows.All(r => !r.Excluded && !r.Pending && !r.Complete), "unticking one restores every app that shares the folder");
+}
+
+static void PendingDecompressCompleteNotifies()
+{
+    // Half-Life 2, Lost Coast, Episode One and Episode Two share one folder. Ticking any of them
+    // pends the whole folder. The open list has already previewed those rows red.
+    var apps = new List<InstallLayout.AppInstall>
+    {
+        new() { Key = "L|220", Acf = Acf("220", "Half-Life 2", "Half-Life 2", 4), Roots = { @"C:\Half-Life 2" }, GroupKey = "L|220" },
+        new() { Key = "L|340", Acf = Acf("340", "Lost Coast", "Half-Life 2", 68), Roots = { @"C:\Half-Life 2" }, GroupKey = "L|220" },
+        new() { Key = "L|380", Acf = Acf("380", "Episode One", "Half-Life 2", 68), Roots = { @"C:\Half-Life 2" }, GroupKey = "L|220" },
+        new() { Key = "L|420", Acf = Acf("420", "Episode Two", "Half-Life 2", 68), Roots = { @"C:\Half-Life 2" }, GroupKey = "L|220" },
+        new() { Key = "L|400", Acf = Acf("400", "Portal", "Portal", 4), Roots = { @"C:\Portal" }, GroupKey = "L|400" },
+    };
+    var rows = apps.Select(a => new InstallLayout.ExclusionRow { Key = a.Key }).ToList();
+    InstallLayout.ToggleExclusion(apps, rows, "L|380", true);
+    var group = InstallLayout.GroupKeys(apps, "L|380");
+    Check(group.Select(k => k[(k.LastIndexOf('|') + 1)..]).OrderBy(s => s, StringComparer.Ordinal).SequenceEqual(new[] { "220", "340", "380", "420" }),
+        "the decompress job covers every app on the shared folder");
+
+    var settings = new AppSettings();
+    var state = new RunState();
+    foreach (var row in rows)
+    {
+        if (!row.Excluded) continue;
+        settings.ExcludedGames.Add(row.Key);
+        state.SetPendingDecompress(row.Key);
+    }
+    const string other = "L|500";
+    settings.ExcludedGames.Add(other);
+    state.SetPendingDecompress(other);
+
+    var items = new List<ExcludableItem>
+    {
+        new() { Key = "L|220", DisplayName = "Half-Life 2 (220)", Excluded = true, Pending = true },
+        new() { Key = "L|340", DisplayName = "Half-Life 2: Lost Coast (340)", Excluded = true, Pending = true },
+        new() { Key = "L|380", DisplayName = "Half-Life 2: Episode One (380)", Excluded = true, Pending = true },
+        new() { Key = "L|420", DisplayName = "Half-Life 2: Episode Two (420)", Excluded = true, Pending = true },
+        new() { Key = "L|400", DisplayName = "Portal (400)" },
+        new() { Key = other, DisplayName = "Other (500)", Excluded = true, Pending = true },
+    };
+
+    int notifies = 0;
+    string path = Path.Combine(Path.GetTempPath(), "lzxtest-" + Guid.NewGuid().ToString("N") + ".json");
+    try
+    {
+        ExclusionListSync.CompletePending(state, group, () => AtomicJson.Save(path, state), () =>
+        {
+            notifies++;
+            var saved = RunState.Normalize(AtomicJson.Load(path, () => new RunState()));
+            Check(group.All(saved.IsDecompressComplete) && group.All(k => !saved.IsDecompressPending(k)),
+                "the save lands before the UI is told");
+            Check(saved.IsDecompressPending(other) && !saved.IsDecompressComplete(other),
+                "a different pending game is not completed");
+            // What the open Exclusion list does on the notification: repaint from engine state.
+            ExclusionListSync.ApplyFlags(items, settings, state);
+        });
+    }
+    finally { foreach (var f in new[] { path, path + ".bak", path + ".tmp" }) File.Delete(f); }
+
+    Check(notifies == 1, "the open list is notified once when Pending becomes Complete");
+    foreach (var key in group)
+    {
+        var item = items.Single(i => i.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        Check(item.Excluded && item.Complete && !item.Pending, key + " reports Complete");
+        Check(GameListRows.Classify(item.Excluded, item.Pending, item.Complete) == GameRowKind.Complete, key + " paints green");
+    }
+    var portal = items.Single(i => i.Key == "L|400");
+    Check(!portal.Excluded && !portal.Pending && !portal.Complete
+        && GameListRows.Classify(portal.Excluded, portal.Pending, portal.Complete) == GameRowKind.Default,
+        "an unticked game stays the default colour");
+    var still = items.Single(i => i.Key == other);
+    Check(still.Excluded && still.Pending && !still.Complete
+        && GameListRows.Classify(still.Excluded, still.Pending, still.Complete) == GameRowKind.Pending,
+        "another game that is still decompressing stays red");
 }
 
 static SteamGameState Snap(string name, string build, int flags = 4, string? workshop = null) =>
