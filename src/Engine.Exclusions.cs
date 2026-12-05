@@ -16,15 +16,7 @@ internal sealed partial class Engine
             libs = _libraries.ToList();
         }
         var items = LibraryDiscovery.ListInstalledExcludable(libs, settings);
-        lock (_lock)
-        {
-            foreach (var item in items)
-            {
-                item.Excluded = settings.IsGameExcluded(item.Key);
-                item.Pending = _state.IsDecompressPending(item.Key);
-                item.Complete = _state.IsDecompressComplete(item.Key);
-            }
-        }
+        lock (_lock) ExclusionListSync.ApplyFlags(items, settings, _state);
         return items;
     }
 
@@ -70,7 +62,7 @@ internal sealed partial class Engine
                 if (_state.PendingGameListActions.Count == 0) _state.DecompressStuck = false;
             }
             _settings.Save();
-            _state.Save();
+            SaveExclusionStateAndNotify();
         }
         if (excluded)
             Log.Write($"Exclusion list: {label} checked; the shared folder is Pending decompress once (takes priority over compression, not idle-gated).");
@@ -101,7 +93,7 @@ internal sealed partial class Engine
         {
             ApplyExclusionRows(rows);
             settings.Save();
-            _state.Save();
+            SaveExclusionStateAndNotify();
         }
     }
 
@@ -172,7 +164,7 @@ internal sealed partial class Engine
                     lock (_lock)
                     {
                         _state.ClearDecompressFlags(key);
-                        _state.Save();
+                        SaveExclusionStateAndNotify();
                     }
                     continue;
                 }
@@ -183,12 +175,9 @@ internal sealed partial class Engine
                 Log.Write($"Decompressing excluded game: {unit.DisplayName} ({string.Join("; ", UnitRoots(unit))})");
                 bool finished = DecompressUnit(unit);
                 if (!finished) return HasPendingDecompress;
+                // group is every app on the shared folder, so they leave Pending together.
                 lock (_lock)
-                {
-                    foreach (var g in group)
-                        if (_state.IsDecompressPending(g)) _state.SetDecompressComplete(g);
-                    _state.Save();
-                }
+                    ExclusionListSync.CompletePending(_state, group, _state.Save, NotifyGameListChanged);
             }
         }
         finally
@@ -294,7 +283,7 @@ internal sealed partial class Engine
             if (removed == 0)
             {
                 // Files report WOF but none could be unpacked.
-                lock (_lock) { _state.DecompressStuck = true; _state.Save(); }
+                lock (_lock) { _state.DecompressStuck = true; SaveExclusionStateAndNotify(); }
                 Log.Write($"{u.DisplayName}: decompress stuck, reboot may fix.");
             }
             return false;
@@ -401,7 +390,7 @@ internal sealed partial class Engine
             int c = _state.CompletedDecompressKeys.RemoveAll(k => drop.Contains(k));
             if (_state.PendingGameListActions.Count == 0) _state.DecompressStuck = false;
             if (n > 0) settings.Save();
-            if (p > 0 || c > 0 || n > 0) _state.Save();
+            if (p > 0 || c > 0 || n > 0) SaveExclusionStateAndNotify();
         }
         if (remove.Count > 0)
             Log.Write($"Removed {remove.Count} exclusion(s) for games or folders that are no longer installed.");
@@ -418,10 +407,21 @@ internal sealed partial class Engine
                 _state.SetPendingDecompress(key);
                 n++;
             }
-            if (n > 0) _state.Save();
+            if (n > 0) SaveExclusionStateAndNotify();
         }
         if (n > 0)
             Log.Write($"Queued {n} newly excluded game(s) to decompress immediately (takes priority over compression, not idle-gated).");
+    }
+
+    /// <summary>Caller holds <c>_lock</c>. Persist Pending/Complete (or the stuck flag) and repaint the open list. Not a library rescan.</summary>
+    private void SaveExclusionStateAndNotify() =>
+        ExclusionListSync.SaveAndNotify(_state.Save, NotifyGameListChanged);
+
+    /// <summary>Posted to the UI thread by <see cref="MainForm"/>. Must not call back into the engine.</summary>
+    private void NotifyGameListChanged()
+    {
+        try { GameListChanged?.Invoke(); }
+        catch (Exception ex) { Log.Write("Exclusion list notify failed: " + ex.Message); }
     }
 
     /// <summary>File-level symlink/junction/etc. (known non-WOF tag). WOF and tag 0 are still checked.</summary>
