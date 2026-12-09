@@ -90,6 +90,7 @@ var tests = new (string Name, Action Body)[]
     ("A unit that flips to flags 6 before its walk is skipped and requeued", FlipToQueuedBeforeWalkIsRequeued),
     ("A pending state is never recorded into last-known Steam state", PendingStateIsNotLastKnown),
     ("Upgrade: pending trigger keys wait, then one walk when the buildid changes", UpgradePendingTriggersWaitForNewBuild),
+    ("Queued Steam updates stay counted until the key completes, is dropped, or is excluded", QueuedCountStaysUntilSettled),
     ("A workshop startup resave that only changes timestamps queues nothing", WorkshopStartupResaveQueuesNothing),
     ("A changed workshop manifest queues that item and not the game", WorkshopManifestChangeQueuesOnlyTheItem),
     ("A workshop change never queues the game", WorkshopChangeDoesNotQueueTheGame),
@@ -2747,27 +2748,9 @@ static void UpgradePendingTriggersWaitForNewBuild()
     Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, Array.Empty<string>()).Count == 0,
         "a startup scan does not queue flags 6 or 1030, including over a flags-6 baseline");
 
-    static void Partition(List<string> keys, Dictionary<string, SteamGameState> now, Dictionary<string, SteamGameState> known,
-        List<string> start, List<string> hold, List<string> drop)
-    {
-        foreach (var key in keys)
-        {
-            now.TryGetValue(key, out var state);
-            known.TryGetValue(key, out var baseline);
-            switch (SteamUpdateQueue.DecideTriggered(key, state, baseline))
-            {
-                case SteamUpdateQueue.TriggerDecision.Start: start.Add(key); break;
-                case SteamUpdateQueue.TriggerDecision.Hold: hold.Add(key); break;
-                case SteamUpdateQueue.TriggerDecision.Drop: drop.Add(key); break;
-            }
-        }
-    }
-
-    var start = new List<string>();
-    var hold = new List<string>();
-    var drop = new List<string>();
-    Partition(pending, current, lastKnown, start, hold, drop);
-    Check(start.Count == 0 && drop.Count == 0 && hold.Count == 4 && new HashSet<string>(hold).SetEquals(pending),
+    var waiting = SteamUpdateQueue.PartitionTriggered(pending, current, lastKnown, _ => false);
+    Check(waiting.Ready.Count == 0 && waiting.Drop.Count == 0 && waiting.Hold.Count == 4
+        && new HashSet<string>(waiting.Kept, StringComparer.OrdinalIgnoreCase).SetEquals(pending),
         "the existing pending keys wait; none are dropped and none walk yet");
 
     // Steam finishes. Three builds move to the build that was targeted. Anno's target was already its installed build.
@@ -2776,16 +2759,17 @@ static void UpgradePendingTriggersWaitForNewBuild()
     current[stellaris] = Fingerprint("Stellaris", "27144646", "1796341031", "31602211251", 4);
     current[anno] = Fingerprint("Anno 2070", "11514956", "1756479692", "4276585126", 4);
 
-    start.Clear(); hold.Clear(); drop.Clear();
-    Partition(pending, current, lastKnown, start, hold, drop);
-    Check(start.Count == 3 && start.Contains(tf2) && start.Contains(dreamlight) && start.Contains(stellaris),
+    var part = SteamUpdateQueue.PartitionTriggered(pending, current, lastKnown, _ => false);
+    Check(part.Ready.Count == 3 && part.Ready.Contains(tf2) && part.Ready.Contains(dreamlight) && part.Ready.Contains(stellaris),
         "each pending key walks once when flags return to 4 with a new buildid");
-    Check(drop.Count == 1 && drop[0] == anno && hold.Count == 0,
+    Check(part.Drop.Count == 1 && part.Drop[0] == anno && part.Hold.Count == 0,
         "Anno settles to the same buildid and is not walked");
+    Check(part.Kept.Count == 3 && !part.Kept.Contains(anno),
+        "started keys stay queued until the walk finishes; Anno leaves now");
     Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, pending).Count == 0,
         "the scan does not add a second key for a game that is already pending");
 
-    foreach (var key in start)
+    foreach (var key in part.Ready)
         Check(SteamUpdateQueue.RecordProcessed(lastKnown, key, current[key]), key + " records the settled manifest");
     Check(lastKnown[dreamlight].StateFlags == 4 && lastKnown[dreamlight].BuildId == "26987840",
         "the flags-6 baseline is replaced only by the finished build");
@@ -2795,12 +2779,98 @@ static void UpgradePendingTriggersWaitForNewBuild()
         "a pending state is not written back over the finished baseline");
     Check(lastKnown[tf2].StateFlags == 4, "flags 6 did not replace the baseline");
 
-    pending.RemoveAll(k => start.Contains(k) || drop.Contains(k));
-    Check(pending.Count == 0, "started and dropped keys leave the queue");
-    Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, pending).Count == 0,
+    var again = SteamUpdateQueue.PartitionTriggered(part.Kept, current, lastKnown, _ => false);
+    Check(again.Ready.Count == 0 && again.Drop.Count == 3 && again.Kept.Count == 0,
+        "the finished build is not walked a second time");
+    var queue = part.Kept.ToList();
+    foreach (var key in part.Ready)
+        Check(SteamUpdateQueue.RemoveQueued(queue, key), "completion removes " + key);
+    Check(queue.Count == 0, "started keys leave the queue when the walk completes");
+    Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, queue).Count == 0,
         "after that one walk, nothing is queued again");
     Check(SteamUpdateQueue.DecideTriggered(tf2, current[tf2], lastKnown[tf2]) == SteamUpdateQueue.TriggerDecision.Drop,
         "the finished build is not walked a second time");
+}
+
+static void QueuedCountStaysUntilSettled()
+{
+    const string readyKey = @"c:\program files (x86)\steam|440";
+    const string heldKey = @"c:\program files (x86)\steam|281990";
+    const string dropKey = @"c:\program files (x86)\steam|48240";
+    const string excludedKey = @"c:\program files (x86)\steam|4000";
+    var lastKnown = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [readyKey] = Fingerprint("Team Fortress 2", "26937511", "1795708261", "32362296548", 4),
+        [heldKey] = Fingerprint("Stellaris", "26940520", "1796341031", "31602211251", 4),
+        [dropKey] = Fingerprint("Anno 2070", "11514956", "1756479692", "4276585126", 6),
+        [excludedKey] = Fingerprint("Garry's Mod", "1", "1", "1", 4),
+    };
+    var snap = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [readyKey] = Fingerprint("Team Fortress 2", "27245850", "1795708261", "32362296548", 4),
+        [heldKey] = Fingerprint("Stellaris", "26940520", "1796341031", "31602211251", 1030),
+        [dropKey] = Fingerprint("Anno 2070", "11514956", "1756479692", "4276585126", 4),
+        [excludedKey] = Fingerprint("Garry's Mod", "2", "1", "1", 4),
+    };
+    var pending = new List<string> { readyKey, heldKey, dropKey, excludedKey };
+    bool Excluded(string key) => key.Equals(excludedKey, StringComparison.OrdinalIgnoreCase);
+
+    // A and D. One ready key and one held key stay. The drop and the excluded key leave.
+    var part = SteamUpdateQueue.PartitionTriggered(pending, snap, lastKnown, Excluded);
+    Check(part.Ready.Count == 1 && part.Ready[0] == readyKey, "one ready key (flags 4, new buildid) starts");
+    Check(part.Hold.Count == 1 && part.Hold[0] == heldKey, "flags 1030 stays held");
+    Check(part.Drop.Count == 1 && part.Drop[0] == dropKey, "flags 6 back to 4 with the same buildid is dropped");
+    Check(part.Kept.Count == 2 && part.Kept[0] == readyKey && part.Kept[1] == heldKey,
+        "the ready key stays counted with the held key");
+    Check(!part.Kept.Contains(dropKey) && !part.Kept.Contains(excludedKey),
+        "a dropped key and an excluded key leave the queue");
+
+    var unread = SteamUpdateQueue.PartitionTriggered(new[] { readyKey, excludedKey }, null, lastKnown, Excluded);
+    Check(unread.Ready.Count == 0 && unread.Drop.Count == 0 && unread.Hold.Count == 1 && unread.Kept.Count == 1
+        && unread.Kept[0] == readyKey,
+        "when manifests cannot be read, a key that is not excluded stays queued and does not start");
+
+    // B. The ready key becomes pending before its turn. GateWalk defers it; the queue does not gain a copy.
+    var gate = SteamUpdateQueue.GateWalk(new[] { 6 });
+    Check(!gate.Walk && gate.Requeue, "GateWalk defers flags 6");
+    var queue = part.Kept.ToList();
+    Check(!SteamUpdateQueue.LeaveQueued(queue, readyKey), "deferral does not add another entry");
+    Check(!SteamUpdateQueue.LeaveQueued(queue, readyKey.ToUpperInvariant()), "deferral matches the key ignoring case");
+    Check(queue.Count == 2 && queue[0] == readyKey && queue[1] == heldKey, "the count stays at two");
+
+    snap[readyKey] = Fingerprint("Team Fortress 2", "27245850", "1795708261", "32362296548", 6);
+    var deferred = SteamUpdateQueue.PartitionTriggered(queue, snap, lastKnown, Excluded);
+    Check(deferred.Ready.Count == 0 && deferred.Hold.Count == 2 && deferred.Kept.Count == 2
+        && deferred.Kept.Contains(readyKey) && deferred.Kept.Contains(heldKey),
+        "while it is pending the next sort holds it and does not walk it twice");
+
+    snap[readyKey] = Fingerprint("Team Fortress 2", "27245850", "1795708261", "32362296548", 4);
+    var once = SteamUpdateQueue.PartitionTriggered(deferred.Kept, snap, lastKnown, Excluded);
+    Check(once.Ready.Count == 1 && once.Ready[0] == readyKey && once.Kept.Count == 2,
+        "the deferred key walks once when the manifest settles");
+
+    // C. Completing the ready key leaves the held key. Settling and completing the held key empties the queue.
+    Check(SteamUpdateQueue.RecordProcessed(lastKnown, readyKey, snap[readyKey]), "the finished build is recorded");
+    Check(SteamUpdateQueue.DecideTriggered(readyKey, snap[readyKey], lastKnown[readyKey]) == SteamUpdateQueue.TriggerDecision.Drop,
+        "after completion the same build does not start again");
+    queue = once.Kept.ToList();
+    Check(SteamUpdateQueue.RemoveQueued(queue, readyKey), "completion removes the ready key");
+    Check(SteamUpdateQueue.RemoveQueued(queue, readyKey.ToUpperInvariant()) == false, "a second remove finds nothing");
+    Check(queue.Count == 1 && queue[0] == heldKey, "only the held key remains");
+    var afterReady = SteamUpdateQueue.PartitionTriggered(queue, snap, lastKnown, Excluded);
+    Check(afterReady.Ready.Count == 0 && afterReady.Hold.Count == 1 && afterReady.Kept.Count == 1 && afterReady.Kept[0] == heldKey,
+        "the completed key is gone, so the next sort does not walk it");
+
+    snap[heldKey] = Fingerprint("Stellaris", "27144646", "1796341031", "31602211251", 4);
+    var heldReady = SteamUpdateQueue.PartitionTriggered(queue, snap, lastKnown, Excluded);
+    Check(heldReady.Ready.Count == 1 && heldReady.Ready[0] == heldKey && heldReady.Kept.Count == 1,
+        "the held key walks once when it settles on a new build");
+    Check(SteamUpdateQueue.RecordProcessed(lastKnown, heldKey, snap[heldKey]), "the held key's finished build is recorded");
+    Check(SteamUpdateQueue.RemoveQueued(heldReady.Kept, heldKey) && heldReady.Kept.Count == 0,
+        "the queue is empty after the held key completes");
+
+    var cased = new List<string> { readyKey.ToUpperInvariant(), readyKey };
+    Check(SteamUpdateQueue.RemoveQueued(cased, readyKey) && cased.Count == 0, "RemoveQueued is case-insensitive");
 }
 
 static string AloftWorkshop(string timeLastFullCheck, string item111Manifest, string item111Updated, string needsUpdate = "0", string? extraItem = null)

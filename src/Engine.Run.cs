@@ -113,52 +113,29 @@ internal sealed partial class Engine
                 else if (_state.ActiveRun == RunKind.None)
                 {
                     List<string> pending;
-                    lock (_lock) pending = _state.PendingTriggerKeys.ToList();
+                    Dictionary<string, SteamGameState>? known = null;
+                    lock (_lock)
+                    {
+                        pending = _state.PendingTriggerKeys.ToList();
+                        if (_state.HasLastKnownSteamState)
+                            known = new Dictionary<string, SteamGameState>(_state.LastKnownSteamState, StringComparer.OrdinalIgnoreCase);
+                    }
                     if (pending.Count > 0)
                     {
                         Dictionary<string, SteamGameState>? snap = null;
                         try { snap = CaptureSteamSnapshot(Settings); }
                         catch (Exception ex) { Log.Write("Could not read Steam manifests before a queued walk: " + ex.Message); }
 
-                        var ready = new List<string>();
-                        var hold = new List<string>();
-                        foreach (var key in pending)
-                        {
-                            bool excluded;
-                            SteamGameState? known = null;
-                            lock (_lock)
-                            {
-                                excluded = _settings.IsGameExcluded(key);
-                                if (_state.HasLastKnownSteamState)
-                                    _state.LastKnownSteamState.TryGetValue(key, out known);
-                            }
-                            if (excluded) continue;
-                            if (snap == null)
-                            {
-                                hold.Add(key);
-                                continue;
-                            }
-                            snap.TryGetValue(key, out var state);
-                            switch (SteamUpdateQueue.DecideTriggered(key, state, known))
-                            {
-                                case SteamUpdateQueue.TriggerDecision.Start:
-                                    ready.Add(key);
-                                    break;
-                                case SteamUpdateQueue.TriggerDecision.Hold:
-                                    hold.Add(key);
-                                    break;
-                                case SteamUpdateQueue.TriggerDecision.Drop:
-                                    break; // flags settled back to the same build; the key was the UpdateRequired bit
-                            }
-                        }
-
+                        // A start key stays queued until the walk finishes. Drop and excluded keys leave.
+                        // A key queued while the manifests were being read was not decided and stays too.
+                        var part = SteamUpdateQueue.PartitionTriggered(pending, snap, known, key => Settings.IsGameExcluded(key));
                         lock (_lock)
                         {
                             var decided = new HashSet<string>(pending, StringComparer.OrdinalIgnoreCase);
-                            var held = new HashSet<string>(hold, StringComparer.OrdinalIgnoreCase);
+                            var stay = new HashSet<string>(part.Kept, StringComparer.OrdinalIgnoreCase);
                             var kept = new List<string>();
                             foreach (var k in _state.PendingTriggerKeys)
-                                if (!decided.Contains(k) || held.Contains(k)) kept.Add(k);
+                                if (!decided.Contains(k) || stay.Contains(k)) kept.Add(k);
                             if (!SameKeys(kept, _state.PendingTriggerKeys))
                             {
                                 _state.PendingTriggerKeys = kept;
@@ -166,19 +143,19 @@ internal sealed partial class Engine
                             }
                         }
 
-                        if (ready.Count > 0)
+                        if (part.Ready.Count > 0)
                         {
                             _loggedSteamHold = false;
-                            StartRun(RunKind.Triggered, ready);
+                            StartRun(RunKind.Triggered, part.Ready);
                         }
                         else if (_state.RunFullScanNow || ScheduleDue())
                             StartRun(RunKind.Scheduled, null);
-                        else if (hold.Count > 0)
+                        else if (part.Hold.Count > 0)
                         {
                             if (WalkReadyWorkshop()) continue;
                             if (!_loggedSteamHold)
                             {
-                                Log.Write($"Queued Steam update still in progress ({hold.Count} game(s)); waiting for the manifest to settle.");
+                                Log.Write($"Queued Steam update still in progress ({part.Hold.Count} game(s)); waiting for the manifest to settle.");
                                 _loggedSteamHold = true;
                             }
                             SetPhase(Phase.Waiting, "Waiting for Steam to finish updating");
@@ -402,6 +379,10 @@ internal sealed partial class Engine
         MeasureMissingSavings(units);
         if (ShouldAbort) return;
 
+        // A started key with no install cannot finish. Drop it so the next sort does not start an empty run.
+        if (kind == RunKind.Triggered)
+            ReleaseUnwalkableTriggerKeys(discovered);
+
         ScanAfterPass();
 
         FinishPass(kind);
@@ -409,6 +390,31 @@ internal sealed partial class Engine
         RefreshLibraries();
         // Re-check ACFs after the end-of-pass scan. Logs only when something is queued.
         RunGuarded("Post-pass ACF scan", () => ScanSteamManifests("Post-pass", quietIfUnchanged: true));
+    }
+
+    /// <summary>
+    /// A triggered key that matched no unit (the install is gone) is removed so the next sort does not start an empty run.
+    /// Deferred, incomplete and completed units are still in <paramref name="discovered"/> and are left to those paths.
+    /// </summary>
+    private void ReleaseUnwalkableTriggerKeys(List<WorkUnit> discovered)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var u in discovered)
+        {
+            seen.Add(u.Key);
+            foreach (var k in u.AppKeys) seen.Add(k);
+        }
+        bool changed;
+        lock (_lock)
+        {
+            changed = false;
+            foreach (var k in _state.TriggeredUnitKeys)
+                if (!seen.Contains(k) && SteamUpdateQueue.RemoveQueued(_state.PendingTriggerKeys, k))
+                    changed = true;
+            if (changed) _state.Save();
+        }
+        if (changed)
+            Log.Write("Queued Steam update has no install to walk; removed it from the queue.");
     }
 
     /// <summary>Close out a completed pass: record a finished full scan, log the totals, return to idle.</summary>
@@ -737,8 +743,17 @@ internal sealed partial class Engine
                     _gameLog.Steam[key] = new GameLogEntry { Name = name, BuildId = now.BuildId, Library = u.Library.Path, CompletedUtc = DateTime.UtcNow };
                     RecordProcessedSteamState(key, SteamGameState.FromAcf(now));
                 }
+                // The key stays through a partial walk. It leaves only once an app was recorded and none
+                // of them still have an update pending (those were put back on the queue above).
+                bool queueChanged = false;
+                if (requeue.Count == 0 && ready.Count > 0)
+                {
+                    if (SteamUpdateQueue.RemoveQueued(_state.PendingTriggerKeys, u.Key)) queueChanged = true;
+                    foreach (var appKey in u.AppKeys)
+                        if (SteamUpdateQueue.RemoveQueued(_state.PendingTriggerKeys, appKey)) queueChanged = true;
+                }
                 if (ready.Count > 0) _gameLog.Save();
-                if (requeue.Count > 0) _state.Save();
+                if (requeue.Count > 0 || queueChanged) _state.Save();
                 if (!was && IsCompletedForDisplay(u)) BumpCompleted(u);
             }
         }
@@ -750,6 +765,8 @@ internal sealed partial class Engine
                 if (!IsCompletedForDisplay(u)) BumpCompleted(u);
                 _gameLog.Folders[u.Key] = new FolderLogEntry { LatestMtimeTicks = mt, FileCount = count, CompletedUtc = DateTime.UtcNow };
                 _gameLog.Save();
+                if (SteamUpdateQueue.RemoveQueued(_state.PendingTriggerKeys, u.Key))
+                    _state.Save();
             }
         }
         string shared = u.Apps.Count > 1 ? $" ({u.Apps.Count} apps, one folder)" : "";
