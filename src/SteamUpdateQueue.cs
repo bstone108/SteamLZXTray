@@ -20,6 +20,13 @@ internal static class SteamUpdateQueue
         Drop,
     }
 
+    /// <summary>
+    /// One pass over the pending-trigger queue. Ready keys are walked and stay queued until that walk finishes.
+    /// Hold keys stay. Drop keys settled back to the same build and are removed. Kept is the queue after this pass
+    /// (ready and hold, in the original order). Excluded keys are in none of the lists.
+    /// </summary>
+    public readonly record struct TriggerPartition(List<string> Ready, List<string> Hold, List<string> Drop, List<string> Kept);
+
     /// <summary>Result of re-reading a unit's manifests immediately before it walks.</summary>
     public readonly record struct WalkGate(bool Walk, bool Requeue);
 
@@ -72,6 +79,54 @@ internal static class SteamUpdateQueue
     }
 
     /// <summary>
+    /// Sort <paramref name="pending"/> into start, hold and drop, and the keys that stay queued.
+    /// A start key stays until the walk finishes. A hold key stays. A drop or excluded key leaves.
+    /// When <paramref name="snap"/> is null the manifests could not be read: nothing starts and nothing is dropped.
+    /// <paramref name="lastKnown"/> null means there is no baseline yet.
+    /// </summary>
+    public static TriggerPartition PartitionTriggered(
+        IReadOnlyList<string> pending,
+        Dictionary<string, SteamGameState>? snap,
+        Dictionary<string, SteamGameState>? lastKnown,
+        Func<string, bool> excluded)
+    {
+        var ready = new List<string>();
+        var hold = new List<string>();
+        var drop = new List<string>();
+        var kept = new List<string>();
+        foreach (var key in pending)
+        {
+            if (excluded(key)) continue;
+            if (snap == null)
+            {
+                hold.Add(key);
+                kept.Add(key);
+                continue;
+            }
+            SteamGameState? state = null;
+            snap.TryGetValue(key, out state);
+            SteamGameState? known = null;
+            if (lastKnown != null)
+                lastKnown.TryGetValue(key, out known);
+            switch (DecideTriggered(key, state, known))
+            {
+                case TriggerDecision.Start:
+                    ready.Add(key);
+                    kept.Add(key);
+                    break;
+                case TriggerDecision.Hold:
+                    hold.Add(key);
+                    kept.Add(key);
+                    break;
+                case TriggerDecision.Drop:
+                    drop.Add(key);
+                    break;
+            }
+        }
+        return new TriggerPartition(ready, hold, drop, kept);
+    }
+
+    /// <summary>
     /// Fresh StateFlags read from each app's ACF immediately before that unit walks. An empty list means
     /// there was nothing to read (a custom folder, or the file could not be read) and the walk proceeds.
     /// Pending skips the walk and keeps the key queued. A manifest that is not installed is skipped and not queued.
@@ -93,6 +148,20 @@ internal static class SteamUpdateQueue
         if (pending.Any(k => k.Equals(key, StringComparison.OrdinalIgnoreCase))) return false;
         pending.Add(key);
         return true;
+    }
+
+    /// <summary>Remove <paramref name="key"/> from the pending-trigger queue. Returns true when an entry was removed.</summary>
+    public static bool RemoveQueued(IList<string> pending, string key)
+    {
+        if (string.IsNullOrEmpty(key)) return false;
+        bool removed = false;
+        for (int i = pending.Count - 1; i >= 0; i--)
+        {
+            if (!pending[i].Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
+            pending.RemoveAt(i);
+            removed = true;
+        }
+        return removed;
     }
 
     /// <summary>
