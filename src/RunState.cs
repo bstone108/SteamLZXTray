@@ -262,9 +262,10 @@ internal sealed class SteamGameState
     /// UpdateRunning (256), UpdatePaused (512), UpdateStarted (1024), Validating (131072),
     /// AddingFiles (262144), Preallocating (524288), Downloading (1048576), Staging (2097152),
     /// Committing (4194304), UpdateStopping (8388608).
-    /// UpdateRequired (2) is not included: it means an update is available and the files already on
-    /// disk are a finished install. Locked (16) is DataLocked, not an update. Halo's 1042 is
-    /// UpdateRequired | Locked | UpdateStarted, so UpdateStarted makes it updating.
+    /// UpdateRequired (2) is not a live bit: Steam sets it while an update is queued and the files
+    /// on disk are still the previous build (flags 6 is UpdateRequired | FullyInstalled). It is pending
+    /// through <see cref="IsUpdatePending"/>, not through this mask. Locked (16) is DataLocked, not an
+    /// update. Halo's 1042 is UpdateRequired | Locked | UpdateStarted, so UpdateStarted makes it updating.
     /// UpdatePaused is included: a paused update is not finished, and Steam writes again when it resumes.
     /// AddingFiles, Preallocating and UpdateStopping are the rest of that same pipeline.
     /// </summary>
@@ -284,7 +285,11 @@ internal sealed class SteamGameState
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Workshop { get; set; }
 
-    /// <summary>FullyInstalled is set, and Steam is not updating, validating, or missing files. SharedOnly and AppRunning still count. StagingSize, TargetBuildID and the Bytes* fields are not consulted.</summary>
+    /// <summary>
+    /// FullyInstalled is set, and none of the <see cref="NotReady"/> bits are set. SharedOnly and AppRunning still count.
+    /// UpdateRequired does not clear this: flags 6 stays in the game total and on the Exclusion list.
+    /// StagingSize, TargetBuildID and the Bytes* fields are not consulted. Readiness to compress is <see cref="IsReadyToCompress"/>.
+    /// </summary>
     public static bool IsFullyInstalled(int stateFlags) =>
         (stateFlags & FullyInstalled) != 0 && (stateFlags & NotReady) == 0;
 
@@ -295,16 +300,37 @@ internal sealed class SteamGameState
         state != null && IsFullyInstalled(state.StateFlags);
 
     /// <summary>
-    /// True when a live update/download bit is set. A walk that a Steam update already triggered waits on this.
-    /// Discovery also keeps the app in the total while the bit is set; it does not start that walk.
+    /// True when a live update/download bit is set. Discovery keeps the app in the total while the bit is set.
+    /// A queued update (UpdateRequired only, flags 6) is not live; <see cref="IsUpdatePending"/> covers both.
     /// </summary>
     public static bool IsUpdating(int stateFlags) => (stateFlags & Updating) != 0;
 
     /// <summary>
+    /// Steam is going to write this install, or already is. UpdateRequired (2) means the update is queued
+    /// and the files on disk are still the previous build. The live bits are <see cref="Updating"/>.
+    /// StagingSize, TargetBuildID, Bytes* and UpdateResult are not consulted.
+    /// </summary>
+    public static bool IsUpdatePending(int stateFlags) =>
+        (stateFlags & (UpdateRequired | Updating)) != 0;
+
+    /// <summary>
+    /// Safe to compress: the install is on disk and Steam has neither queued nor started an update.
+    /// Flags 6 (UpdateRequired | FullyInstalled) is installed and counted, and is not ready.
+    /// </summary>
+    public static bool IsReadyToCompress(int stateFlags) =>
+        IsFullyInstalled(stateFlags) && !IsUpdatePending(stateFlags);
+
+    public static bool IsReadyToCompress(AcfInfo? manifest) =>
+        manifest != null && IsReadyToCompress(manifest.StateFlags);
+
+    public static bool IsReadyToCompress(SteamGameState? state) =>
+        state != null && IsReadyToCompress(state.StateFlags);
+
+    /// <summary>
     /// Belongs in discovery, the game total and the Exclusion list. A finished install uses
-    /// <see cref="IsFullyInstalled"/>. A live update whose files are still on disk counts too:
-    /// Steam clears the FullyInstalled bit while it is updating (Halo shows 1042, UpdateRequired | Locked | UpdateStarted).
-    /// That does not make the app ready to compress; <see cref="IsUpdating"/> holds the triggered walk.
+    /// <see cref="IsFullyInstalled"/>, so a queued update (flags 6) stays listed. A live update whose
+    /// files are still on disk counts too: Steam clears the FullyInstalled bit while it is updating
+    /// (Halo shows 1042, UpdateRequired | Locked | UpdateStarted). That does not make the app ready to compress.
     /// </summary>
     public static bool IsCounted(int stateFlags) =>
         IsFullyInstalled(stateFlags) || (IsUpdating(stateFlags) && (stateFlags & NotInstalled) == 0);
@@ -330,4 +356,17 @@ internal sealed class SteamGameState
         && SizeOnDisk == other.SizeOnDisk
         && StateFlags == other.StateFlags
         && (Workshop ?? "") == (other.Workshop ?? "");
+
+    /// <summary>
+    /// Same install for queueing. UpdateRequired may differ: Steam sets that bit while an update is queued
+    /// and clears it again when the update is cancelled, without changing the build. Buildid, LastUpdated,
+    /// SizeOnDisk and workshop still have to match. <see cref="SameAs"/> keeps the exact flags for the cache.
+    /// </summary>
+    public bool SameInstall(SteamGameState other) =>
+        other != null
+        && BuildId == other.BuildId
+        && LastUpdated == other.LastUpdated
+        && SizeOnDisk == other.SizeOnDisk
+        && (Workshop ?? "") == (other.Workshop ?? "")
+        && (StateFlags & ~UpdateRequired) == (other.StateFlags & ~UpdateRequired);
 }

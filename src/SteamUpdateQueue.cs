@@ -3,13 +3,28 @@ namespace SteamLZXTray;
 /// <summary>
 /// Detects Steam-manifest changes that should be added to the pending-trigger queue (live watcher hits,
 /// the startup ACF scan, and the end-of-pass scan). Detection only queues; it never writes the cached ACF
-/// baseline. That cache is updated only after a game is processed through the normal compress path.
-/// Live watching stays on whenever the setting is on, including during a pass.
+/// baseline. That cache is updated only after a game is processed through the normal compress path, and a
+/// pending update is never stored as that baseline. Live watching stays on whenever the setting is on,
+/// including during a pass.
 /// </summary>
 internal static class SteamUpdateQueue
 {
-    /// <param name="stateFlags">The ACF StateFlags bitmask. Ready when the FullyInstalled bit is set and Steam is not writing the install.</param>
-    /// <param name="knownSame">True when last-known state already matches this ACF (no change).</param>
+    /// <summary>What to do with one key already on the pending-trigger queue.</summary>
+    public enum TriggerDecision
+    {
+        /// <summary>Manifest is ready and the install changed. Walk it.</summary>
+        Start,
+        /// <summary>Update is queued or running. Leave the key queued.</summary>
+        Hold,
+        /// <summary>Settled back to the same build. The key was the UpdateRequired bit; do not walk.</summary>
+        Drop,
+    }
+
+    /// <summary>Result of re-reading a unit's manifests immediately before it walks.</summary>
+    public readonly record struct WalkGate(bool Walk, bool Requeue);
+
+    /// <param name="stateFlags">The ACF StateFlags bitmask. Ready when the install is on disk and no update is queued or running.</param>
+    /// <param name="knownSame">True when last-known state already matches this install (UpdateRequired alone is not a change).</param>
     /// <param name="hasLastKnownBaseline">True when last-known Steam state has been seeded.</param>
     /// <param name="gameLogBuildMatches">
     /// Used only when there is no last-known baseline: true if the game log already has this buildid
@@ -27,7 +42,7 @@ internal static class SteamUpdateQueue
         bool alreadyPending,
         string? workshop = null)
     {
-        return SteamGameState.IsFullyInstalled(stateFlags)
+        return SteamGameState.IsReadyToCompress(stateFlags)
             && !SteamGameState.IsWorkshopBusy(workshop)
             && !knownSame
             && !(!hasLastKnownBaseline && gameLogBuildMatches)
@@ -36,23 +51,69 @@ internal static class SteamUpdateQueue
     }
 
     /// <summary>
-    /// A queued key is walked when its manifest is ready. A custom folder, or a Steam key whose manifest
-    /// is gone, is not held. A live update (see <see cref="SteamGameState.IsUpdating"/>) stays on the queue.
-    /// Stale StagingSize, TargetBuildID and Bytes* values do not hold it.
+    /// A queued key is walked when its manifest is ready to compress. A custom folder, or a Steam key whose
+    /// manifest is gone, is not held. A queued or live update stays on the queue. Stale StagingSize,
+    /// TargetBuildID and Bytes* values do not hold it.
     /// </summary>
     public static bool ShouldStartTriggered(string key, SteamGameState? state)
     {
         if (!AppSettings.IsSteamExclusionKey(key)) return true;
         if (state == null) return true;
-        if (SteamGameState.IsUpdating(state.StateFlags)) return false;
-        return SteamGameState.IsFullyInstalled(state);
+        return SteamGameState.IsReadyToCompress(state);
     }
+
+    /// <summary>
+    /// Readiness, then the baseline. A pending manifest waits. A manifest that settled to the same build
+    /// (flags 6 back to 4, buildid unchanged) is dropped so a key queued by that bit is not walked.
+    /// A new buildid starts. <paramref name="lastKnown"/> null means there is no baseline to compare.
+    /// </summary>
+    public static TriggerDecision DecideTriggered(string key, SteamGameState? now, SteamGameState? lastKnown)
+    {
+        if (!ShouldStartTriggered(key, now)) return TriggerDecision.Hold;
+        if (lastKnown != null && now != null && lastKnown.SameInstall(now)) return TriggerDecision.Drop;
+        return TriggerDecision.Start;
+    }
+
+    /// <summary>
+    /// Fresh StateFlags read from each app's ACF immediately before that unit walks. An empty list means
+    /// there was nothing to read (a custom folder, or the file could not be read) and the walk proceeds.
+    /// Pending skips the walk and keeps the key queued. A manifest that is not installed is skipped and not queued.
+    /// </summary>
+    public static WalkGate GateWalk(IReadOnlyList<int> freshFlags)
+    {
+        if (freshFlags.Count == 0) return new WalkGate(true, false);
+        foreach (var flags in freshFlags)
+            if (SteamGameState.IsUpdatePending(flags)) return new WalkGate(false, true);
+        foreach (var flags in freshFlags)
+            if (SteamGameState.IsReadyToCompress(flags)) return new WalkGate(true, false);
+        return new WalkGate(false, false);
+    }
+
+    /// <summary>Add <paramref name="key"/> to the pending-trigger queue if it is not already there. Returns true when it was added.</summary>
+    public static bool LeaveQueued(IList<string> pending, string key)
+    {
+        if (string.IsNullOrEmpty(key)) return false;
+        if (pending.Any(k => k.Equals(key, StringComparison.OrdinalIgnoreCase))) return false;
+        pending.Add(key);
+        return true;
+    }
+
+    /// <summary>
+    /// Scheduled, manual and full-scan passes walk a unit when it has no manifest (a custom folder) or any
+    /// app is ready to compress. A queued or in-progress update stays out of that pass. A triggered run does
+    /// not use this: its keys stay in order so a resume cursor still lands, and <see cref="GateWalk"/> skips
+    /// one that is pending.
+    /// </summary>
+    public static bool IncludeInPass(IReadOnlyList<AcfInfo> apps) =>
+        apps.Count == 0 || apps.Any(SteamGameState.IsReadyToCompress);
 
     public sealed record Detection(string Key, SteamGameState State, string Why);
 
     /// <summary>
-    /// Fully installed games that are new or changed versus the pass-start snapshot (when given) or the
+    /// Ready-to-compress games that are new or changed versus the pass-start snapshot (when given) or the
     /// cached last-known state (when given). The snapshot and cache are read-only: this method does not write them.
+    /// A transition that only sets or clears UpdateRequired is not a change, so flags 4 to 6 does not queue and
+    /// flags 6 back to 4 with the same buildid does not queue either. A new buildid does.
     /// </summary>
     public static List<Detection> DetectChanges(
         Dictionary<string, SteamGameState> current,
@@ -65,18 +126,18 @@ internal static class SteamUpdateQueue
         var found = new List<Detection>();
         foreach (var (key, now) in current)
         {
-            if (!SteamGameState.IsFullyInstalled(now)) continue; // still updating; the watcher will queue when it finishes
+            if (!SteamGameState.IsReadyToCompress(now)) continue; // queued or running; the watcher queues it when it settles
             if (SteamGameState.IsWorkshopBusy(now.Workshop)) continue;
             string? why = null;
             if (passSnapshot != null)
             {
                 if (!passSnapshot.TryGetValue(key, out var snap)) why = "installed during the pass";
-                else if (!snap.SameAs(now)) why = "changed during the pass";
+                else if (!snap.SameInstall(now)) why = "changed during the pass";
             }
             if (why == null && lastKnown != null)
             {
                 if (!lastKnown.TryGetValue(key, out var prev)) why = "new";
-                else if (!prev.SameAs(now)) why = "changed since last known state";
+                else if (!prev.SameInstall(now)) why = "changed since last known state";
             }
             if (why == null) continue;
             if (excluded(key)) continue;
@@ -101,7 +162,26 @@ internal static class SteamUpdateQueue
     public static Dictionary<string, SteamGameState> CloneCache(Dictionary<string, SteamGameState> cache) =>
         new(cache, StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Record one game's ACF fingerprint after it was processed through the normal compress path.</summary>
-    public static void RecordProcessed(Dictionary<string, SteamGameState> cache, string key, SteamGameState now) =>
+    /// <summary>
+    /// First-run baseline. Pending manifests are left out, so a queued update is not stored as the settled install.
+    /// When that game becomes ready it is seen as new and queued once.
+    /// </summary>
+    public static Dictionary<string, SteamGameState> BaselineWithoutPending(Dictionary<string, SteamGameState> current)
+    {
+        var kept = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, state) in current)
+            if (!SteamGameState.IsUpdatePending(state.StateFlags)) kept[key] = state;
+        return kept;
+    }
+
+    /// <summary>
+    /// Record one game's ACF fingerprint after it was processed through the normal compress path.
+    /// A pending state is refused, so the previous baseline stays until the install settles.
+    /// </summary>
+    public static bool RecordProcessed(Dictionary<string, SteamGameState> cache, string key, SteamGameState now)
+    {
+        if (SteamGameState.IsUpdatePending(now.StateFlags)) return false;
         cache[key] = now;
+        return true;
+    }
 }
