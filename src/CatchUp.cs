@@ -98,7 +98,7 @@ internal static class CatchUp
                 Library = c.Library,
                 CompletedUtc = DateTime.UtcNow,
             };
-            if (state.HasLastKnownSteamState && c.Acf != null)
+            if (state.HasLastKnownSteamState && c.Acf != null && !SteamGameState.IsUpdatePending(c.Acf.StateFlags))
                 state.LastKnownSteamState[c.Key] = SteamGameState.FromAcf(c.Acf);
         }
     }

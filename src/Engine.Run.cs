@@ -125,7 +125,13 @@ internal sealed partial class Engine
                         foreach (var key in pending)
                         {
                             bool excluded;
-                            lock (_lock) excluded = _settings.IsGameExcluded(key);
+                            SteamGameState? known = null;
+                            lock (_lock)
+                            {
+                                excluded = _settings.IsGameExcluded(key);
+                                if (_state.HasLastKnownSteamState)
+                                    _state.LastKnownSteamState.TryGetValue(key, out known);
+                            }
                             if (excluded) continue;
                             if (snap == null)
                             {
@@ -133,8 +139,17 @@ internal sealed partial class Engine
                                 continue;
                             }
                             snap.TryGetValue(key, out var state);
-                            if (SteamUpdateQueue.ShouldStartTriggered(key, state)) ready.Add(key);
-                            else hold.Add(key);
+                            switch (SteamUpdateQueue.DecideTriggered(key, state, known))
+                            {
+                                case SteamUpdateQueue.TriggerDecision.Start:
+                                    ready.Add(key);
+                                    break;
+                                case SteamUpdateQueue.TriggerDecision.Hold:
+                                    hold.Add(key);
+                                    break;
+                                case SteamUpdateQueue.TriggerDecision.Drop:
+                                    break; // flags settled back to the same build; the key was the UpdateRequired bit
+                            }
                         }
 
                         lock (_lock)
@@ -283,12 +298,17 @@ internal sealed partial class Engine
         LibrariesChanged?.Invoke();
 
         RunKind kind = _state.ActiveRun;
-        units = units.Where(u => u.Apps.Count == 0 || u.Apps.Any(a => SteamGameState.IsFullyInstalled(a))).ToList();
+        var discovered = units;
         if (kind == RunKind.Triggered)
         {
+            // Keep every queued key, including one whose update is pending, so a resume cursor still
+            // lands. GateWalk skips that unit and leaves the key queued. Dropping it here used to make
+            // the cursor "no longer exist" and the run start over.
             var set = new HashSet<string>(_state.TriggeredUnitKeys, StringComparer.OrdinalIgnoreCase);
             units = units.Where(u => set.Contains(u.Key) || u.AppKeys.Any(set.Contains)).ToList();
         }
+        else
+            units = units.Where(u => SteamUpdateQueue.IncludeInPass(u.Apps)).ToList();
 
         int start = 0;
         string? resumeRel = null;
@@ -310,6 +330,8 @@ internal sealed partial class Engine
                 start = units.Count;
                 resumeRel = null;
             }
+            else if (ContinueAfterFilteredResume(discovered, units, out start))
+                resumeRel = null;
             else Log.Write($"Resume unit '{_state.CurrentUnitKey}' no longer exists; starting from the beginning.");
         }
 
@@ -321,6 +343,14 @@ internal sealed partial class Engine
             // New scheduled/manual work skips checked games. Items already in this pass's queue
             // (resume position or a triggered key) are still walked; the per-file guard keeps that safe.
             if (LibraryDiscovery.IsUnitExcluded(settings, u) && !resuming && kind != RunKind.Triggered)
+            {
+                resumeRel = null;
+                continue;
+            }
+
+            // The batch was built from the manifests at pass start. Re-read before this unit walks:
+            // a game that flipped to queued or in progress is skipped and left on the trigger queue.
+            if (DeferIfUpdatePending(u))
             {
                 resumeRel = null;
                 continue;
@@ -522,16 +552,71 @@ internal sealed partial class Engine
         for (int i = 0; i < n; i++) yield return new AppPair(u.Apps[i], u.AppKeys[i]);
     }
 
+    /// <summary>
+    /// The resume unit is still installed but was left out of this walk (a scheduled pass skips a queued
+    /// update). Continue with the next unit that is still in the walk. Starting over would walk the
+    /// games before it a second time. A pending unit is put back on the trigger queue.
+    /// </summary>
+    private bool ContinueAfterFilteredResume(List<WorkUnit> discovered, List<WorkUnit> walk, out int start)
+    {
+        start = 0;
+        int was = discovered.FindIndex(u => u.Key.Equals(_state.CurrentUnitKey, StringComparison.OrdinalIgnoreCase));
+        if (was < 0) return false;
+        var later = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int n = was + 1; n < discovered.Count; n++) later.Add(discovered[n].Key);
+        int next = walk.FindIndex(u => later.Contains(u.Key));
+        start = next >= 0 ? next : walk.Count;
+        var skipped = discovered[was];
+        if (skipped.Apps.Any(a => SteamGameState.IsUpdatePending(a.StateFlags)))
+        {
+            lock (_lock)
+            {
+                if (SteamUpdateQueue.LeaveQueued(_state.PendingTriggerKeys, skipped.Key))
+                    _state.Save();
+            }
+            Log.Write($"Resume unit '{skipped.DisplayName}' has an update pending; leaving it queued and continuing after it.");
+        }
+        else Log.Write($"Resume unit '{skipped.DisplayName}' is not in this walk; continuing after it.");
+        return true;
+    }
+
+    /// <summary>Re-read each app manifest. A pending update is not walked; the key stays queued for when Steam finishes.</summary>
+    private bool DeferIfUpdatePending(WorkUnit u)
+    {
+        if (u.Apps.Count == 0) return false;
+        var fresh = new List<int>(u.Apps.Count);
+        foreach (var app in u.Apps)
+        {
+            var now = AcfInfo.Read(app.ManifestPath);
+            if (now != null) fresh.Add(now.StateFlags);
+        }
+        var gate = SteamUpdateQueue.GateWalk(fresh);
+        if (gate.Walk) return false;
+        if (gate.Requeue)
+        {
+            lock (_lock)
+            {
+                if (SteamUpdateQueue.LeaveQueued(_state.PendingTriggerKeys, u.Key))
+                    _state.Save();
+            }
+            Log.Write($"{u.DisplayName}: Steam has an update queued or in progress; leaving it queued until the manifest settles.");
+        }
+        return true;
+    }
+
     private void MarkUnitComplete(WorkUnit u)
     {
         if (u.Apps.Count > 0)
         {
             var ready = new List<(AcfInfo Now, string Key, string Fingerprint)>();
+            var requeue = new List<string>();
             foreach (var pair in AppPairs(u))
             {
                 var now = AcfInfo.Read(pair.App.ManifestPath);
-                if (now == null || !SteamGameState.IsFullyInstalled(now) || now.BuildId != pair.App.BuildId)
+                if (now == null || !SteamGameState.IsReadyToCompress(now) || now.BuildId != pair.App.BuildId)
                 {
+                    if (now != null && SteamGameState.IsUpdatePending(now.StateFlags))
+                        requeue.Add(pair.Key);
                     Log.Write($"{pair.App.Name}: manifest changed during walk; not marking complete.");
                     continue;
                 }
@@ -542,6 +627,8 @@ internal sealed partial class Engine
             }
             lock (_lock)
             {
+                foreach (var key in requeue)
+                    SteamUpdateQueue.LeaveQueued(_state.PendingTriggerKeys, key);
                 bool was = IsCompletedForDisplay(u);
                 foreach (var (now, key, fp) in ready)
                 {
@@ -550,6 +637,7 @@ internal sealed partial class Engine
                     RecordProcessedSteamState(key, SteamGameState.FromAcf(now, fp));
                 }
                 if (ready.Count > 0) _gameLog.Save();
+                if (requeue.Count > 0) _state.Save();
                 if (!was && IsCompletedForDisplay(u)) BumpCompleted(u);
             }
         }

@@ -133,7 +133,7 @@ internal sealed partial class Engine
         if (queued) _wake.Set();
     }
 
-    /// <summary>Queues the game if it is fully installed and changed. Does not write the cached ACF baseline.</summary>
+    /// <summary>Queues the game if it is ready to compress and the install changed. Does not write the cached ACF baseline.</summary>
     private bool TryQueueWatcherHit(string key, AcfInfo acf)
     {
         string workshop = InstallLayout.ReadWorkshopFingerprint(acf.ManifestPath, acf.AppId);
@@ -146,7 +146,7 @@ internal sealed partial class Engine
         lock (_lock)
         {
             bool seeded = _state.HasLastKnownSteamState;
-            bool knownSame = seeded && _state.LastKnownSteamState.TryGetValue(key, out var prev) && prev.SameAs(now);
+            bool knownSame = seeded && _state.LastKnownSteamState.TryGetValue(key, out var prev) && prev.SameInstall(now);
             bool logMatches = !seeded && _gameLog.Steam.TryGetValue(key, out var logged) && logged.BuildId == acf.BuildId;
             bool queue = SteamUpdateQueue.ShouldQueue(
                 acf.StateFlags,
@@ -176,9 +176,9 @@ internal sealed partial class Engine
 
     /// <summary>
     /// After a finished pass, full scan of every ACF (a backup; live watching stays on during the pass).
-    /// Compares against the pass-start snapshot and last known state, and queues any fully
-    /// installed game that changed or is new. Queuing does not write the cached ACF baseline.
-    /// Games that are not ready (update running, files missing, and the other busy bits) are left for the live watcher.
+    /// Compares against the pass-start snapshot and last known state, and queues any game that is
+    /// ready to compress and changed or new. Queuing does not write the cached ACF baseline.
+    /// A queued or running update is left until the manifest settles.
     /// </summary>
     private void ScanAfterPass()
     {
@@ -253,10 +253,13 @@ internal sealed partial class Engine
 
             if (known == null)
             {
-                // First run only: seed the baseline so every installed game is not queued. Detections after this
-                // never write the cache; it is updated when a game is processed through the normal compress path.
-                RememberSteamState(current);
-                Log.Write($"{reason} ACF scan: recorded {current.Count} game(s) as last known state (no prior baseline).");
+                // First run only: seed the baseline so every installed game is not queued. A pending update is
+                // not recorded. Detections after this never write the cache; it is updated when a game is
+                // processed through the normal compress path.
+                int recorded = RememberSteamState(current);
+                int waiting = current.Count - recorded;
+                Log.Write($"{reason} ACF scan: recorded {recorded} game(s) as last known state (no prior baseline)."
+                    + (waiting > 0 ? $" {waiting} game(s) have an update pending and were not recorded." : ""));
                 return;
             }
 
@@ -272,8 +275,8 @@ internal sealed partial class Engine
     }
 
     /// <summary>
-    /// Queues every fully installed game whose state differs from the pass-start snapshot (when given) or from the last
-    /// known state (when given). Returns the display names queued, for the log.
+    /// Queues every ready-to-compress game whose install differs from the pass-start snapshot (when given) or from the last
+    /// known state (when given). Returns the display names queued, for the log. UpdateRequired alone is not a difference.
     /// </summary>
     private List<string> QueueChangedGames(
         Dictionary<string, SteamGameState> current,
@@ -310,21 +313,23 @@ internal sealed partial class Engine
         return queued;
     }
 
-    /// <summary>First-run baseline only. Later detections must not call this; use <see cref="RecordProcessedSteamState"/> after a compress walk.</summary>
-    private void RememberSteamState(Dictionary<string, SteamGameState> current)
+    /// <summary>First-run baseline only. Later detections must not call this; use <see cref="RecordProcessedSteamState"/> after a compress walk. Pending games are omitted. Returns how many were recorded.</summary>
+    private int RememberSteamState(Dictionary<string, SteamGameState> current)
     {
+        var baseline = SteamUpdateQueue.BaselineWithoutPending(current);
         lock (_lock)
         {
-            _state.LastKnownSteamState = new Dictionary<string, SteamGameState>(current, StringComparer.OrdinalIgnoreCase);
+            _state.LastKnownSteamState = baseline;
             _state.HasLastKnownSteamState = true;
             _state.Save();
         }
+        return baseline.Count;
     }
 
-    /// <summary>Update the cached ACF fingerprint for one game after it was walked and marked complete.</summary>
+    /// <summary>Update the cached ACF fingerprint for one game after it was walked and marked complete. A pending state is not recorded.</summary>
     private void RecordProcessedSteamState(string key, SteamGameState now)
     {
-        SteamUpdateQueue.RecordProcessed(_state.LastKnownSteamState, key, now);
+        if (!SteamUpdateQueue.RecordProcessed(_state.LastKnownSteamState, key, now)) return;
         _state.HasLastKnownSteamState = true;
         _state.Save();
     }

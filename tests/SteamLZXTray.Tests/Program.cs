@@ -78,6 +78,14 @@ var tests = new (string Name, Action Body)[]
     ("Status page: drive total and other-apps use the same EMA window, so other never reads higher than total", StatusPageDriveRatesStayConsistent),
     ("Sparse files: one full allocated range is cleared and compressed; a 4 KiB hole or a failed query is skipped and not cleared; undo restores the flag", SparseAllocatedRanges),
     ("Stale StagingSize, TargetBuildID and Bytes* stay installed; StateFlags 1042 is counted and a triggered walk waits", StaleManifestCountsAndLiveUpdateWaits),
+    ("Flags 6 with bytes still to download is pending, still counted, and does not queue", QueuedUpdateFlags6DoesNotQueue),
+    ("Flags 1030 is a pending update", InProgressFlags1030IsPending),
+    ("Flags 4 with stale StagingSize, TargetBuildID and Bytes* is ready and not pending", StaleIdleFlags4IsReady),
+    ("Flags 4 to 6 does not queue; 6 to 4 queues only for a new buildid", UpdateRequiredTransitionQueuesOnlyNewBuild),
+    ("Scheduled pass skips a game at flags 6", ScheduledPassSkipsQueuedUpdate),
+    ("A unit that flips to flags 6 before its walk is skipped and requeued", FlipToQueuedBeforeWalkIsRequeued),
+    ("A pending state is never recorded into last-known Steam state", PendingStateIsNotLastKnown),
+    ("Upgrade: pending trigger keys wait, then one walk when the buildid changes", UpgradePendingTriggersWaitForNewBuild),
 };
 
 int failed = 0;
@@ -2459,8 +2467,8 @@ static void StaleManifestCountsAndLiveUpdateWaits()
     // A game that is actually gone is not counted. An update that is only "available" is not updating.
     Check(!SteamGameState.IsCounted(SteamGameState.Uninstalled), "uninstalled is not counted");
     Check(!SteamGameState.IsCounted(SteamGameState.FullyInstalled | SteamGameState.FilesMissing), "files missing is not counted");
-    Check(!SteamGameState.IsUpdating(SteamGameState.FullyInstalled | SteamGameState.UpdateRequired),
-        "UpdateRequired alone is an available update, not an active one");
+    Check(SteamGameState.IsUpdatePending(SteamGameState.FullyInstalled | SteamGameState.UpdateRequired),
+        "UpdateRequired means Steam has the game queued");
     Check(SteamGameState.IsUpdating(SteamGameState.FullyInstalled | SteamGameState.UpdatePaused), "a paused update waits");
 
     // Per-app state is kept while the ACF is still in the library. .08 dropping the app from discovery
@@ -2483,6 +2491,322 @@ static void StaleManifestCountsAndLiveUpdateWaits()
         int err = FileWalk.Apply(true, true, clearFirst => clearFirst ? 0 : 87);
         Check(kind == FileWalkKind.Compress && err == 0, "the replaced file is attempted and compressed");
     }
+}
+
+// Dec 9, 2026 manifests. Bytes*, StagingSize and TargetBuildID are present so a regression that
+// starts reading them fails these checks. They are not signals.
+
+static AcfInfo ReadAcf(string body)
+{
+    string path = TempFile(body);
+    try
+    {
+        var acf = AcfInfo.Read(path);
+        if (acf == null) throw new Exception("manifest did not parse");
+        return acf;
+    }
+    finally { try { File.Delete(path); } catch { } }
+}
+
+static SteamGameState Fingerprint(string name, string build, string updated, string size, int flags) =>
+    new() { Name = name, BuildId = build, LastUpdated = updated, SizeOnDisk = size, StateFlags = flags };
+
+static void QueuedUpdateFlags6DoesNotQueue()
+{
+    // Team Fortress 2, queued, not started. StateFlags 6. 408752111 bytes still to download, none downloaded.
+    var tf2 = ReadAcf("""
+        "AppState"
+        {
+            "appid" "440"
+            "name" "Team Fortress 2"
+            "StateFlags" "6"
+            "installdir" "Team Fortress 2"
+            "LastUpdated" "1795708261"
+            "SizeOnDisk" "32362296548"
+            "StagingSize" "0"
+            "buildid" "26937511"
+            "BytesToDownload" "408752111"
+            "BytesDownloaded" "0"
+            "BytesToStage" "0"
+            "BytesStaged" "0"
+            "TargetBuildID" "27245850"
+        }
+        """);
+    const string key = @"c:\program files (x86)\steam|440";
+    Check(tf2.StateFlags == 6 && tf2.BuildId == "26937511", "flags 6 and the installed build are what the manifest says");
+    Check(SteamGameState.IsUpdatePending(tf2.StateFlags) && !SteamGameState.IsReadyToCompress(tf2), "queued update is pending, not ready");
+    Check(SteamGameState.IsFullyInstalled(tf2) && SteamGameState.IsCounted(tf2), "flags 6 stays installed for the total and the Exclusion list");
+    var state = SteamGameState.FromAcf(tf2);
+    Check(!SteamUpdateQueue.ShouldQueue(tf2.StateFlags, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "a scan does not queue flags 6");
+    Check(!SteamUpdateQueue.ShouldStartTriggered(key, state), "a triggered walk waits at flags 6");
+    var (walks, counts) = CountDiscovered(tf2);
+    Check(walks.Count == 1 && walks[0].Apps[0].AppId == "440" && counts.Total == 1, "flags 6 is still discovered and counted");
+}
+
+static void InProgressFlags1030IsPending()
+{
+    // Stellaris, update running. 1030 = UpdateRequired | FullyInstalled | UpdateStarted.
+    var stellaris = ReadAcf("""
+        "AppState"
+        {
+            "appid" "281990"
+            "name" "Stellaris"
+            "StateFlags" "1030"
+            "installdir" "Stellaris"
+            "LastUpdated" "1796341031"
+            "SizeOnDisk" "31602211251"
+            "StagingSize" "318515847"
+            "buildid" "26940520"
+            "BytesToDownload" "206890416"
+            "BytesDownloaded" "203515104"
+            "BytesToStage" "318515847"
+            "BytesStaged" "311943983"
+            "TargetBuildID" "27144646"
+        }
+        """);
+    Check(stellaris.StateFlags == 1030 && stellaris.BuildId == "26940520", "flags 1030 keeps the build that is still on disk");
+    Check(1030 == (SteamGameState.UpdateRequired | SteamGameState.FullyInstalled | SteamGameState.UpdateStarted), "1030 is those three bits");
+    Check(SteamGameState.IsUpdatePending(1030) && SteamGameState.IsUpdating(1030), "an in-progress update is pending");
+    Check(!SteamGameState.IsReadyToCompress(stellaris) && !SteamGameState.IsFullyInstalled(stellaris), "flags 1030 is not ready");
+    Check(SteamGameState.IsCounted(stellaris), "the files are still on disk, so it stays in the total");
+    const string key = @"c:\program files (x86)\steam|281990";
+    Check(!SteamUpdateQueue.ShouldQueue(1030, knownSame: false, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false),
+        "a scan does not queue flags 1030");
+    Check(!SteamUpdateQueue.ShouldStartTriggered(key, SteamGameState.FromAcf(stellaris)), "a triggered walk waits at flags 1030");
+}
+
+static void StaleIdleFlags4IsReady()
+{
+    // X3: Reunion is idle at flags 4 with a leftover StagingSize of the whole install.
+    var x3 = ReadAcf("""
+        "AppState"
+        {
+            "appid" "2810"
+            "name" "X3: Reunion"
+            "StateFlags" "4"
+            "installdir" "X3 - Reunion"
+            "LastUpdated" "1757177507"
+            "SizeOnDisk" "4430232700"
+            "StagingSize" "4428038045"
+            "buildid" "12521808"
+            "BytesToDownload" "0"
+            "BytesDownloaded" "0"
+            "BytesToStage" "0"
+            "BytesStaged" "0"
+            "TargetBuildID" "12521808"
+        }
+        """);
+    // Train Simulator Classic is idle at flags 4. TargetBuildID is an old build, not the installed one.
+    var train = ReadAcf("""
+        "AppState"
+        {
+            "appid" "24010"
+            "name" "Train Simulator Classic"
+            "StateFlags" "4"
+            "installdir" "RailWorks"
+            "LastUpdated" "1761405278"
+            "SizeOnDisk" "8450010834"
+            "StagingSize" "0"
+            "buildid" "20528197"
+            "BytesToDownload" "0"
+            "BytesDownloaded" "0"
+            "TargetBuildID" "26080186"
+        }
+        """);
+    // Garry's Mod is idle at flags 4. The Bytes* counters are leftovers from a finished download.
+    var gmod = ReadAcf("""
+        "AppState"
+        {
+            "appid" "4000"
+            "name" "Garry's Mod"
+            "StateFlags" "4"
+            "installdir" "GarrysMod"
+            "LastUpdated" "1796340643"
+            "SizeOnDisk" "7326566277"
+            "StagingSize" "0"
+            "buildid" "27128702"
+            "BytesToDownload" "976432"
+            "BytesDownloaded" "976432"
+            "BytesToStage" "174195209"
+            "BytesStaged" "174195209"
+            "TargetBuildID" "27128702"
+        }
+        """);
+    foreach (var acf in new[] { x3, train, gmod })
+    {
+        Check(acf.StateFlags == 4, acf.Name + " stays flags 4");
+        Check(!SteamGameState.IsUpdatePending(acf.StateFlags) && SteamGameState.IsReadyToCompress(acf),
+            acf.Name + " is ready; stale StagingSize, TargetBuildID and Bytes* are not an update");
+        Check(SteamUpdateQueue.ShouldStartTriggered(@"c:\program files (x86)\steam|" + acf.AppId, SteamGameState.FromAcf(acf)),
+            acf.Name + " does not wait on stale fields");
+    }
+}
+
+static void UpdateRequiredTransitionQueuesOnlyNewBuild()
+{
+    const string tf2 = @"c:\program files (x86)\steam|440";
+    var idle = Fingerprint("Team Fortress 2", "26937511", "1795708261", "32362296548", 4);
+    var queued = Fingerprint("Team Fortress 2", "26937511", "1795708261", "32362296548", 6);
+    var finished = Fingerprint("Team Fortress 2", "27245850", "1795708261", "32362296548", 4);
+    var lastKnown = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { [tf2] = idle };
+    var current = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { [tf2] = queued };
+
+    Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, Array.Empty<string>()).Count == 0,
+        "4 to 6 does not queue");
+
+    lastKnown[tf2] = queued;
+    current[tf2] = finished;
+    var changed = SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, Array.Empty<string>());
+    Check(changed.Count == 1 && changed[0].Key == tf2 && changed[0].State.BuildId == "27245850",
+        "6 to 4 with a new buildid queues");
+    Check(SteamUpdateQueue.DecideTriggered(tf2, finished, queued) == SteamUpdateQueue.TriggerDecision.Start,
+        "the queued key starts once the new build is in place");
+    Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, new[] { tf2 }).Count == 0,
+        "a key that is already pending is not queued a second time");
+
+    current[tf2] = idle;
+    Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, Array.Empty<string>()).Count == 0,
+        "6 to 4 with the same buildid does not queue");
+    Check(SteamUpdateQueue.DecideTriggered(tf2, idle, queued) == SteamUpdateQueue.TriggerDecision.Drop,
+        "6 to 4 with the same buildid causes no walk");
+}
+
+static void ScheduledPassSkipsQueuedUpdate()
+{
+    var queued = new[] { Acf("440", "Team Fortress 2", "Team Fortress 2", 6, "26937511") };
+    var running = new[] { Acf("281990", "Stellaris", "Stellaris", 1030, "26940520") };
+    var idle = new[] { Acf("2810", "X3: Reunion", "X3 - Reunion", 4, "12521808") };
+    Check(!SteamUpdateQueue.IncludeInPass(queued), "a scheduled or full pass skips flags 6");
+    Check(!SteamUpdateQueue.IncludeInPass(running), "a scheduled or full pass skips flags 1030");
+    Check(SteamUpdateQueue.IncludeInPass(idle), "flags 4 is in the pass");
+    Check(SteamUpdateQueue.IncludeInPass(Array.Empty<AcfInfo>()), "a custom folder has no manifest and stays in the pass");
+}
+
+static void FlipToQueuedBeforeWalkIsRequeued()
+{
+    // The batch was built while Team Fortress 2 was flags 4. The ACF read just before its turn is flags 6.
+    const string tf2 = @"c:\program files (x86)\steam|440";
+    var gate = SteamUpdateQueue.GateWalk(new[] { 6 });
+    Check(!gate.Walk && gate.Requeue, "flags 6 is skipped and the key stays queued");
+    var pending = new List<string>();
+    Check(SteamUpdateQueue.LeaveQueued(pending, tf2), "the key is added");
+    Check(pending.Count == 1 && pending[0] == tf2, "one queue entry");
+    Check(!SteamUpdateQueue.LeaveQueued(pending, tf2), "a second defer does not add another entry");
+    var running = SteamUpdateQueue.GateWalk(new[] { 1030 });
+    Check(!running.Walk && running.Requeue, "flags 1030 between the batch and the walk is skipped and requeued");
+    var settled = SteamUpdateQueue.GateWalk(new[] { 4 });
+    Check(settled.Walk && !settled.Requeue, "flags 4 still walks");
+    Check(SteamUpdateQueue.GateWalk(Array.Empty<int>()).Walk, "a custom folder, or an unreadable manifest, is not deferred");
+}
+
+static void PendingStateIsNotLastKnown()
+{
+    const string tf2 = @"c:\program files (x86)\steam|440";
+    const string x3 = @"c:\program files (x86)\steam|2810";
+    var idle = Fingerprint("Team Fortress 2", "26937511", "1795708261", "32362296548", 4);
+    var queued = Fingerprint("Team Fortress 2", "26937511", "1795708261", "32362296548", 6);
+    var x3state = Fingerprint("X3: Reunion", "12521808", "1757177507", "4430232700", 4);
+    var cache = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { [tf2] = idle };
+
+    Check(!SteamUpdateQueue.RecordProcessed(cache, tf2, queued), "RecordProcessed refuses a pending state");
+    Check(cache[tf2].StateFlags == 4 && cache[tf2].BuildId == "26937511", "the settled baseline is left in place");
+
+    var seeded = SteamUpdateQueue.BaselineWithoutPending(new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [tf2] = queued,
+        [x3] = x3state,
+    });
+    Check(!seeded.ContainsKey(tf2) && seeded.ContainsKey(x3) && seeded[x3].StateFlags == 4,
+        "the first-run baseline omits a game Steam has queued");
+    Check(SteamUpdateQueue.RecordProcessed(cache, x3, x3state) && cache[x3].StateFlags == 4 && cache[x3].BuildId == "12521808",
+        "a settled game is recorded");
+}
+
+static void UpgradePendingTriggersWaitForNewBuild()
+{
+    const string lib = @"c:\program files (x86)\steam";
+    string Key(string id) => lib + "|" + id;
+    var tf2 = Key("440");
+    var dreamlight = Key("1401590");
+    var stellaris = Key("281990");
+    var anno = Key("48240");
+
+    // LastKnown as v2026.12.04.10 left it. Dreamlight was marked complete while its flags were 6.
+    // The other three still have the flags-4 baseline from before the queue.
+    var lastKnown = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [tf2] = Fingerprint("Team Fortress 2", "26937511", "1795708261", "32362296548", 4),
+        [dreamlight] = Fingerprint("Disney Dreamlight Valley", "26741906", "1795033892", "29353919012", 6),
+        [stellaris] = Fingerprint("Stellaris", "26940520", "1796341031", "31602211251", 4),
+        [anno] = Fingerprint("Anno 2070", "11514956", "1756479692", "4276585126", 4),
+    };
+    var current = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [tf2] = Fingerprint("Team Fortress 2", "26937511", "1795708261", "32362296548", 6),
+        [dreamlight] = Fingerprint("Disney Dreamlight Valley", "26741906", "1795033892", "29353919012", 6),
+        [stellaris] = Fingerprint("Stellaris", "26940520", "1796341031", "31602211251", 1030),
+        [anno] = Fingerprint("Anno 2070", "11514956", "1756479692", "4276585126", 6),
+    };
+    var pending = new List<string> { tf2, dreamlight, stellaris, anno };
+
+    Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, Array.Empty<string>()).Count == 0,
+        "a startup scan does not queue flags 6 or 1030, including over a flags-6 baseline");
+
+    static void Partition(List<string> keys, Dictionary<string, SteamGameState> now, Dictionary<string, SteamGameState> known,
+        List<string> start, List<string> hold, List<string> drop)
+    {
+        foreach (var key in keys)
+        {
+            now.TryGetValue(key, out var state);
+            known.TryGetValue(key, out var baseline);
+            switch (SteamUpdateQueue.DecideTriggered(key, state, baseline))
+            {
+                case SteamUpdateQueue.TriggerDecision.Start: start.Add(key); break;
+                case SteamUpdateQueue.TriggerDecision.Hold: hold.Add(key); break;
+                case SteamUpdateQueue.TriggerDecision.Drop: drop.Add(key); break;
+            }
+        }
+    }
+
+    var start = new List<string>();
+    var hold = new List<string>();
+    var drop = new List<string>();
+    Partition(pending, current, lastKnown, start, hold, drop);
+    Check(start.Count == 0 && drop.Count == 0 && hold.Count == 4 && new HashSet<string>(hold).SetEquals(pending),
+        "the existing pending keys wait; none are dropped and none walk yet");
+
+    // Steam finishes. Three builds move to the build that was targeted. Anno's target was already its installed build.
+    current[tf2] = Fingerprint("Team Fortress 2", "27245850", "1795708261", "32362296548", 4);
+    current[dreamlight] = Fingerprint("Disney Dreamlight Valley", "26987840", "1795033892", "29353919012", 4);
+    current[stellaris] = Fingerprint("Stellaris", "27144646", "1796341031", "31602211251", 4);
+    current[anno] = Fingerprint("Anno 2070", "11514956", "1756479692", "4276585126", 4);
+
+    start.Clear(); hold.Clear(); drop.Clear();
+    Partition(pending, current, lastKnown, start, hold, drop);
+    Check(start.Count == 3 && start.Contains(tf2) && start.Contains(dreamlight) && start.Contains(stellaris),
+        "each pending key walks once when flags return to 4 with a new buildid");
+    Check(drop.Count == 1 && drop[0] == anno && hold.Count == 0,
+        "Anno settles to the same buildid and is not walked");
+    Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, pending).Count == 0,
+        "the scan does not add a second key for a game that is already pending");
+
+    foreach (var key in start)
+        Check(SteamUpdateQueue.RecordProcessed(lastKnown, key, current[key]), key + " records the settled manifest");
+    Check(lastKnown[dreamlight].StateFlags == 4 && lastKnown[dreamlight].BuildId == "26987840",
+        "the flags-6 baseline is replaced only by the finished build");
+    Check(lastKnown[tf2].BuildId == "27245850" && lastKnown[stellaris].BuildId == "27144646", "the new builds are the baseline");
+    Check(!SteamUpdateQueue.RecordProcessed(lastKnown, tf2,
+            Fingerprint("Team Fortress 2", "27245850", "1795708261", "32362296548", 6)),
+        "a pending state is not written back over the finished baseline");
+    Check(lastKnown[tf2].StateFlags == 4, "flags 6 did not replace the baseline");
+
+    pending.RemoveAll(k => start.Contains(k) || drop.Contains(k));
+    Check(pending.Count == 0, "started and dropped keys leave the queue");
+    Check(SteamUpdateQueue.DetectChanges(current, passSnapshot: null, lastKnown, _ => false, pending).Count == 0,
+        "after that one walk, nothing is queued again");
+    Check(SteamUpdateQueue.DecideTriggered(tf2, current[tf2], lastKnown[tf2]) == SteamUpdateQueue.TriggerDecision.Drop,
+        "the finished build is not walked a second time");
 }
 
 static (List<InstallLayout.Walk> Walks, (int Done, int Total, int Excluded) Counts) CountDiscovered(AcfInfo acf)
