@@ -14,6 +14,11 @@ internal sealed class AppSettings
     public string DailyTime { get; set; } = "03:00";
     public int IntervalHours { get; set; } = 6;
     public bool WatchSteamUpdates { get; set; } = true;
+    /// <summary>
+    /// Compress workshop items. Off by default, and there is no checkbox: set it in settings.json.
+    /// While it is off, a workshop change queues nothing and workshop folders are not walked.
+    /// </summary>
+    public bool CompressWorkshop { get; set; }
     public int MinFileSizeKB { get; set; } = 4;
     public bool TreatFullscreenAsGame { get; set; } = true;
     /// <summary>Install newer GitHub releases automatically (on by default).</summary>

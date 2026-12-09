@@ -16,7 +16,7 @@ internal sealed partial class Engine
         return !ShouldAbort && WaitUnlessPaused();
     }
 
-    /// <summary>Measure every content folder of a walk once. A busy workshop download is left out. False if interrupted.</summary>
+    /// <summary>Measure every content folder of a walk once. Workshop content is not part of the game. False if interrupted.</summary>
     private bool MeasureUnit(WorkUnit u, out GameSavings result)
     {
         long files = 0, saved = 0;

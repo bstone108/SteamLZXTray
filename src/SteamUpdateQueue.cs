@@ -32,18 +32,15 @@ internal static class SteamUpdateQueue
     /// </param>
     /// <param name="excluded">True if this game is on the Exclusion list.</param>
     /// <param name="alreadyPending">True if the game is already on the pending-trigger queue.</param>
-    /// <param name="workshop">Workshop fingerprint, or <see cref="SteamGameState.WorkshopBusy"/> while it is downloading.</param>
     public static bool ShouldQueue(
         int stateFlags,
         bool knownSame,
         bool hasLastKnownBaseline,
         bool gameLogBuildMatches,
         bool excluded,
-        bool alreadyPending,
-        string? workshop = null)
+        bool alreadyPending)
     {
         return SteamGameState.IsReadyToCompress(stateFlags)
-            && !SteamGameState.IsWorkshopBusy(workshop)
             && !knownSame
             && !(!hasLastKnownBaseline && gameLogBuildMatches)
             && !excluded
@@ -127,7 +124,6 @@ internal static class SteamUpdateQueue
         foreach (var (key, now) in current)
         {
             if (!SteamGameState.IsReadyToCompress(now)) continue; // queued or running; the watcher queues it when it settles
-            if (SteamGameState.IsWorkshopBusy(now.Workshop)) continue;
             string? why = null;
             if (passSnapshot != null)
             {

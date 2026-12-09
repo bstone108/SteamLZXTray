@@ -1,5 +1,3 @@
-using System.Text.Json.Serialization;
-
 namespace SteamLZXTray;
 
 internal enum RunKind { None, Scheduled, Manual, Triggered }
@@ -62,6 +60,12 @@ internal sealed class RunState
     public bool HasLastKnownSteamState { get; set; }
     /// <summary>Last observed ACF fingerprint of every Steam game, persisted across restarts for startup and rescan compares.</summary>
     public Dictionary<string, SteamGameState> LastKnownSteamState { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>True once <see cref="WorkshopBaseline"/> has been seeded from the current workshop manifests. Seeding queues nothing.</summary>
+    public bool HasWorkshopBaseline { get; set; }
+    /// <summary>Settled workshop manifests per Steam app key (library|appid). Item id to manifest id. Not part of the game fingerprint.</summary>
+    public Dictionary<string, WorkshopQueue.ItemSet> WorkshopBaseline { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Workshop items waiting for their own walk (library|appid|itemid). Never a game key.</summary>
+    public List<string> PendingWorkshopKeys { get; set; } = new();
 
     public static RunState Load(Action<string>? log) => Normalize(AtomicJson.Load(AppPaths.State, () => new RunState(), log));
 
@@ -78,6 +82,8 @@ internal sealed class RunState
         s.LastFullScanDate = SavingsMath.MigrateLastFullScanDate(s.LastFullScanDate);
         s.PendingTriggerKeys ??= new();
         s.TriggeredUnitKeys ??= new();
+        s.PendingWorkshopKeys ??= new();
+        s.WorkshopBaseline = NormalizeWorkshop(s.WorkshopBaseline);
         s.PendingGameListActions = NormalizeGameListActions(s.PendingGameListActions);
         s.CompletedDecompressKeys = AppSettings.NormalizeKeys(s.CompletedDecompressKeys);
         // A key cannot be both Pending and Complete; Pending wins.
@@ -87,6 +93,26 @@ internal sealed class RunState
             s.CompletedDecompressKeys.RemoveAll(k => pending.Contains(k));
         }
         return s;
+    }
+
+    private static Dictionary<string, WorkshopQueue.ItemSet> NormalizeWorkshop(Dictionary<string, WorkshopQueue.ItemSet>? baseline)
+    {
+        var clean = new Dictionary<string, WorkshopQueue.ItemSet>(StringComparer.OrdinalIgnoreCase);
+        if (baseline == null) return clean;
+        foreach (var (key, set) in baseline)
+        {
+            if (string.IsNullOrWhiteSpace(key) || set == null) continue;
+            var items = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (set.Items != null)
+            {
+                foreach (var (id, manifest) in set.Items)
+                    if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(manifest))
+                        items[id] = manifest;
+            }
+            set.Items = items;
+            clean[key] = set;
+        }
+        return clean;
     }
 
     /// <summary>
@@ -273,17 +299,11 @@ internal sealed class SteamGameState
         UpdateRunning | UpdatePaused | UpdateStarted | Validating | AddingFiles | Preallocating
         | Downloading | Staging | Committing | UpdateStopping;
 
-    /// <summary>Workshop manifest token while Steam is still downloading workshop items. Not a fingerprint.</summary>
-    public const string WorkshopBusy = "busy";
-
     public string Name { get; set; } = "";
     public string BuildId { get; set; } = "";
     public string LastUpdated { get; set; } = "";
     public string SizeOnDisk { get; set; } = "";
     public int StateFlags { get; set; }
-    /// <summary>Workshop manifest fingerprint. Omitted when there is no workshop, so older state files stay the same.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? Workshop { get; set; }
 
     /// <summary>
     /// FullyInstalled is set, and none of the <see cref="NotReady"/> bits are set. SharedOnly and AppRunning still count.
@@ -338,35 +358,31 @@ internal sealed class SteamGameState
     public static bool IsCounted(AcfInfo manifest) =>
         manifest != null && IsCounted(manifest.StateFlags);
 
-    public static bool IsWorkshopBusy(string? workshop) => workshop == WorkshopBusy;
-
-    public static SteamGameState FromAcf(AcfInfo a, string? workshop = null) => new()
+    public static SteamGameState FromAcf(AcfInfo a) => new()
     {
         Name = a.Name,
         BuildId = a.BuildId,
         LastUpdated = a.LastUpdated,
         SizeOnDisk = a.SizeOnDisk,
         StateFlags = a.StateFlags,
-        Workshop = string.IsNullOrEmpty(workshop) ? null : workshop,
     };
 
     public bool SameAs(SteamGameState other) =>
         BuildId == other.BuildId
         && LastUpdated == other.LastUpdated
         && SizeOnDisk == other.SizeOnDisk
-        && StateFlags == other.StateFlags
-        && (Workshop ?? "") == (other.Workshop ?? "");
+        && StateFlags == other.StateFlags;
 
     /// <summary>
     /// Same install for queueing. UpdateRequired may differ: Steam sets that bit while an update is queued
-    /// and clears it again when the update is cancelled, without changing the build. Buildid, LastUpdated,
-    /// SizeOnDisk and workshop still have to match. <see cref="SameAs"/> keeps the exact flags for the cache.
+    /// and clears it again when the update is cancelled, without changing the build. Buildid, LastUpdated
+    /// and SizeOnDisk still have to match. Workshop manifests are not part of this fingerprint.
+    /// <see cref="SameAs"/> keeps the exact flags for the cache.
     /// </summary>
     public bool SameInstall(SteamGameState other) =>
         other != null
         && BuildId == other.BuildId
         && LastUpdated == other.LastUpdated
         && SizeOnDisk == other.SizeOnDisk
-        && (Workshop ?? "") == (other.Workshop ?? "")
         && (StateFlags & ~UpdateRequired) == (other.StateFlags & ~UpdateRequired);
 }

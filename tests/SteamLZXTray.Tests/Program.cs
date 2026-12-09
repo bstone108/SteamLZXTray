@@ -1,6 +1,10 @@
 using System.Text.Json;
 using SteamLZXTray;
 
+// Aloft (1660080) was one of the games a startup resave of appworkshop queued as a whole-game walk.
+const string AloftKey = @"c:\program files (x86)\steam|1660080";
+const string AloftSteamApps = @"c:\program files (x86)\steam\steamapps";
+
 // Minimal test runner (no NuGet): each check throws on failure; exit code = number of failures.
 var tests = new (string Name, Action Body)[]
 {
@@ -50,7 +54,7 @@ var tests = new (string Name, Action Body)[]
     ("Soundtrack, workshop and sourcemods are discovered; download, temp and shader cache are not", InstalledContentRoots),
     ("Exclusion list: one shared folder ticks and unticks together", SharedExclusionToggle),
     ("Exclusion list: pending decompress completing notifies the UI and the shared folder reports Complete", PendingDecompressCompleteNotifies),
-    ("Mid-pass: flags 68 and a finished workshop change are queued; a running update is not", MidPassNewInstallAndWorkshop),
+    ("Mid-pass: flags 68 is queued and a running update is not", MidPassNewInstallAndWorkshop),
     ("Baseline 2 catch-up queues only missing units, marks shared apps done, and leaves the schedule alone", BaselineCatchUp),
     ("ACF cache: startup and watcher queuing leave last-known state unchanged; it updates only after the game is processed", SteamAcfCacheOnlyAfterProcessing),
     ("Manual launch policy: newer stages, same shows, older never goes backwards (pending counts)", LaunchPolicyRules),
@@ -86,6 +90,12 @@ var tests = new (string Name, Action Body)[]
     ("A unit that flips to flags 6 before its walk is skipped and requeued", FlipToQueuedBeforeWalkIsRequeued),
     ("A pending state is never recorded into last-known Steam state", PendingStateIsNotLastKnown),
     ("Upgrade: pending trigger keys wait, then one walk when the buildid changes", UpgradePendingTriggersWaitForNewBuild),
+    ("A workshop startup resave that only changes timestamps queues nothing", WorkshopStartupResaveQueuesNothing),
+    ("A changed workshop manifest queues that item and not the game", WorkshopManifestChangeQueuesOnlyTheItem),
+    ("A workshop change never queues the game", WorkshopChangeDoesNotQueueTheGame),
+    ("Workshop compression off does no workshop walks", WorkshopCompressionOffSkipsWalks),
+    ("NeedsUpdate=1 defers the workshop item", WorkshopNeedsUpdateDefersTheItem),
+    ("Upgrade seeds the workshop manifest baseline and queues nothing", WorkshopUpgradeSeedQueuesNothing),
 };
 
 int failed = 0;
@@ -142,6 +152,7 @@ static void RunStatePropertyNames()
         "TriggeredUnitKeys", "PendingTriggerKeys", "LastScheduledRunUtc", "LastRunCompletedUtc",
         "GameSavings", "LastFullScanDate", "FullScanActive", "DataBaseline", "RunFullScanNow", "RunBytesSaved", "RunFilesProcessed", "RunFilesCompressed",
         "HasPassStartSnapshot", "IgnoreGameLogForPass", "PassStartSnapshot", "HasLastKnownSteamState", "LastKnownSteamState",
+        "HasWorkshopBaseline", "WorkshopBaseline", "PendingWorkshopKeys",
         "PendingGameListActions", "CompletedDecompressKeys", "DecompressStuck",
     }, "state.json");
     SameSet(PropertyNames(new SteamGameState()), new[] { "Name", "BuildId", "LastUpdated", "SizeOnDisk", "StateFlags" }, "snapshot entry");
@@ -194,12 +205,13 @@ static void CurrentStateLoads()
 static void RunStateNulls()
 {
     var s = RunState.Normalize(LoadJson("""
-        { "PassStartSnapshot": null, "LastKnownSteamState": null, "PendingTriggerKeys": null, "TriggeredUnitKeys": null, "PendingGameListActions": null, "CompletedDecompressKeys": null }
+        { "PassStartSnapshot": null, "LastKnownSteamState": null, "PendingTriggerKeys": null, "TriggeredUnitKeys": null, "PendingGameListActions": null, "CompletedDecompressKeys": null, "WorkshopBaseline": null, "PendingWorkshopKeys": null }
         """, () => new RunState()));
     Check(s.PassStartSnapshot != null && s.LastKnownSteamState != null, "dictionaries");
     Check(s.PendingTriggerKeys != null && s.TriggeredUnitKeys != null, "lists");
     Check(s.PendingGameListActions != null && s.PendingGameListActions.Count == 0, "PendingGameListActions empty");
     Check(s.CompletedDecompressKeys != null && s.CompletedDecompressKeys.Count == 0, "CompletedDecompressKeys empty");
+    Check(s.WorkshopBaseline != null && s.PendingWorkshopKeys != null && s.PendingWorkshopKeys.Count == 0, "workshop baseline and queue");
     Check(!s.DecompressStuck, "DecompressStuck defaults false");
 }
 
@@ -248,7 +260,7 @@ static void SettingsPropertyNames()
 {
     SameSet(PropertyNames(new AppSettings()), new[]
     {
-        "CpuThresholdPercent", "DriveThresholdMBps", "ScheduleMode", "DailyTime", "IntervalHours", "WatchSteamUpdates",
+        "CpuThresholdPercent", "DriveThresholdMBps", "ScheduleMode", "DailyTime", "IntervalHours", "WatchSteamUpdates", "CompressWorkshop",
         "MinFileSizeKB", "TreatFullscreenAsGame", "AutoInstallUpdates", "StartMenuShortcut", "CustomFolders", "ExcludedDrives",
         "ExcludedGames",
     }, "settings.json");
@@ -262,7 +274,7 @@ static void SettingsNullsAndDailyTime()
     Check(s.ScheduleMode == ScheduleMode.Interval, "enum by name");
     Check(s.IsExcluded(@"E:\Games") && !s.IsExcluded(@"D:\Games"), "IsExcluded");
     Check(new AppSettings { DailyTime = "garbage" }.DailyTimeOfDay() == TimeSpan.FromHours(3), "bad DailyTime falls back to 03:00");
-    Check(s.WatchSteamUpdates && s.AutoInstallUpdates, "missing properties keep defaults");
+    Check(s.WatchSteamUpdates && s.AutoInstallUpdates && !s.CompressWorkshop, "missing properties keep defaults; workshop compression is off");
     Check(AppSettings.NormalizeKeys(s.ExcludedGames).Count == 0, "missing ExcludedGames is empty");
 }
 
@@ -1028,8 +1040,11 @@ static void InstalledContentRoots()
         Check(game.InstallRoot != null && game.InstallRoot.Contains("common") && game.WorkshopRoot != null && game.WorkshopRoot.Contains(Path.Combine("workshop", "content", "570")),
             "workshop belongs to the owning app, and common beats music");
         Check(ost.InstallRoot != null && ost.InstallRoot.Contains("music") && ost.WorkshopRoot == null, "music-only folder is a unit");
-        Check(found.SelectMany(a => a.Roots).All(r => !r.Contains("downloading") && !r.Contains("shadercache") && !InstallLayout.IsLeftAlone(Path.GetFileName(r) ?? "")),
-            "download and shader cache are not units");
+        Check(found.SelectMany(a => a.Roots).All(r => !r.Contains("downloading") && !r.Contains("shadercache") && !r.Contains("workshop") && !InstallLayout.IsLeftAlone(Path.GetFileName(r) ?? "")),
+            "download, shader cache and workshop content are not part of the game walk");
+        var gameWalk = InstallLayout.Walks(found).Single(w => w.AppKeys.Any(k => k.EndsWith("|570")));
+        Check(gameWalk.Roots.All(r => !r.Contains("workshop")) && gameWalk.WorkshopRoots.Count == 1,
+            "the workshop folder is known, and the game walk does not enter it");
         var mods = InstallLayout.SourceModFolders(apps);
         Check(mods.Count == 1 && mods[0].EndsWith("mymod"), "sourcemod is its own unit");
 
@@ -1043,21 +1058,6 @@ static void InstalledContentRoots()
         var depotWalks = InstallLayout.Walks(sharedDepot);
         Check(depotWalks.Count == 2 && depotWalks.Single(w => w.AppKeys.Count == 2).Roots.Count == 3, "a shared depot folder links those apps into one walk");
         Check(InstallLayout.CanonicalKey(sharedDepot, "L|2") == InstallLayout.CanonicalKey(sharedDepot, "L|1"), "one canonical key");
-
-        string busy = InstallLayout.WorkshopFingerprint("""
-            "AppWorkshop" { "NeedsDownload" "1" "SizeOnDisk" "9" "TimeLastUpdated" "1" }
-            """);
-        string stable = InstallLayout.WorkshopFingerprint("""
-            "AppWorkshop"
-            {
-                "NeedsDownload" "0"
-                "NeedsUpdate" "0"
-                "SizeOnDisk" "9"
-                "TimeLastUpdated" "3"
-                "WorkshopItemsInstalled" { "55" { "size" "9" "timeupdated" "3" } }
-            }
-            """);
-        Check(busy == SteamGameState.WorkshopBusy && stable.Contains("55") && stable != busy, "workshop fingerprint");
     }
     finally { try { Directory.Delete(root, true); } catch { } }
 }
@@ -1156,8 +1156,8 @@ static void PendingDecompressCompleteNotifies()
         "another game that is still decompressing stays red");
 }
 
-static SteamGameState Snap(string name, string build, int flags = 4, string? workshop = null) =>
-    new() { Name = name, BuildId = build, LastUpdated = "1", SizeOnDisk = "1", StateFlags = flags, Workshop = workshop };
+static SteamGameState Snap(string name, string build, int flags = 4) =>
+    new() { Name = name, BuildId = build, LastUpdated = "1", SizeOnDisk = "1", StateFlags = flags };
 
 static void MidPassNewInstallAndWorkshop()
 {
@@ -1171,12 +1171,6 @@ static void MidPassNewInstallAndWorkshop()
     };
     var mid = SteamUpdateQueue.DetectChanges(current, snap, null, _ => false, Array.Empty<string>());
     Check(mid.Count == 1 && mid[0].Key == "L|340" && mid[0].Why == "installed during the pass", "flags 68 is queued mid-pass");
-    var ws = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { ["L|570"] = Snap("Game", "1", workshop: "1|9|55:9:3") };
-    var before = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { ["L|570"] = Snap("Game", "1", workshop: "1|9") };
-    var changed = SteamUpdateQueue.DetectChanges(ws, before, null, _ => false, Array.Empty<string>());
-    Check(changed.Count == 1 && changed[0].Why == "changed during the pass", "a finished workshop change is queued like a game update");
-    ws["L|570"] = Snap("Game", "1", workshop: SteamGameState.WorkshopBusy);
-    Check(SteamUpdateQueue.DetectChanges(ws, before, null, _ => false, Array.Empty<string>()).Count == 0, "workshop still downloading is not queued");
 }
 
 static void BaselineCatchUp()
@@ -2807,6 +2801,152 @@ static void UpgradePendingTriggersWaitForNewBuild()
         "after that one walk, nothing is queued again");
     Check(SteamUpdateQueue.DecideTriggered(tf2, current[tf2], lastKnown[tf2]) == SteamUpdateQueue.TriggerDecision.Drop,
         "the finished build is not walked a second time");
+}
+
+static string AloftWorkshop(string timeLastFullCheck, string item111Manifest, string item111Updated, string needsUpdate = "0", string? extraItem = null)
+{
+    string second = extraItem ?? """
+                "222"
+                {
+                    "size" "20"
+                    "timeupdated" "100"
+                    "timetouched" "100"
+                    "manifest" "666"
+                }
+        """;
+    return $$"""
+        "AppWorkshop"
+        {
+            "appid" "1660080"
+            "SizeOnDisk" "999"
+            "NeedsUpdate" "{{needsUpdate}}"
+            "NeedsDownload" "0"
+            "TimeLastUpdated" "{{timeLastFullCheck}}"
+            "TimeLastAppRan" "50"
+            "TimeLastFullCheck" "{{timeLastFullCheck}}"
+            "WorkshopItemsInstalled"
+            {
+                "111"
+                {
+                    "size" "10"
+                    "timeupdated" "{{item111Updated}}"
+                    "timetouched" "{{item111Updated}}"
+                    "manifest" "{{item111Manifest}}"
+                }
+                {{second}}
+            }
+        }
+        """;
+}
+
+static WorkshopQueue.AppView Aloft(string text, bool downloads = false, bool temp = false) =>
+    WorkshopQueue.Parse(AloftKey, text, downloads, temp);
+
+static void WorkshopStartupResaveQueuesNothing()
+{
+    var installed = Aloft(AloftWorkshop("100", "555", "100"));
+    var resave = Aloft(AloftWorkshop("200", "555", "180"));
+    Check(installed.Items["111"] == "555" && installed.Items["222"] == "666", "the fingerprint is the manifest ids");
+    Check(!installed.Busy && !resave.Busy, "a resave with NeedsUpdate 0 is not a download");
+    var seed = WorkshopQueue.Reconcile(new[] { installed }, null, hasBaseline: false, compressWorkshop: true, Array.Empty<string>(), _ => false);
+    Check(seed.Seeded && seed.Queue.Count == 0, "the first sight of the file queues nothing");
+    var again = WorkshopQueue.Reconcile(new[] { resave }, seed.Baseline, hasBaseline: true, compressWorkshop: true, Array.Empty<string>(), _ => false);
+    Check(again.Queue.Count == 0, "TimeLastFullCheck, timeupdated and timetouched are not a change");
+    var games = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [AloftKey] = Fingerprint("Aloft", "27062980", "1", "1", 4),
+    };
+    Check(SteamUpdateQueue.DetectChanges(games, null, games, _ => false, Array.Empty<string>()).Count == 0,
+        "the resave does not queue Aloft");
+}
+
+static void WorkshopManifestChangeQueuesOnlyTheItem()
+{
+    var before = Aloft(AloftWorkshop("100", "555", "100"));
+    var seed = WorkshopQueue.Reconcile(new[] { before }, null, false, true, Array.Empty<string>(), _ => false);
+    var after = Aloft(AloftWorkshop("300", "777", "300"));
+    var pending = new List<string>();
+    var found = WorkshopQueue.Reconcile(new[] { after }, seed.Baseline, true, compressWorkshop: true, pending, _ => false);
+    Check(found.Queue.Count == 1 && found.Queue[0].ItemId == "111" && found.Queue[0].Manifest == "777",
+        "only the item whose manifest changed is queued");
+    Check(found.Queue.TrueForAll(c => c.ItemId != "222"), "the unchanged item is not queued");
+    string itemKey = WorkshopQueue.ItemKey(AloftKey, "111");
+    Check(SteamUpdateQueue.LeaveQueued(pending, itemKey), "the queue entry is the item, not the game");
+    Check(!pending.Contains(AloftKey), "the game key is not queued");
+    var folders = WorkshopQueue.FoldersToWalk(true, AloftSteamApps, "1660080", new[] { "111" });
+    string expected = Path.Combine(AloftSteamApps, "workshop", "content", "1660080", "111");
+    Check(folders.Count == 1 && folders[0] == expected, "the walk is that item's folder: " + string.Join(", ", folders));
+    Check(!folders[0].Contains(Path.Combine("common", "Aloft")), "the game install is not walked");
+    var games = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase)
+    {
+        [AloftKey] = Fingerprint("Aloft", "27062980", "1", "1", 4),
+    };
+    Check(SteamUpdateQueue.DetectChanges(games, null, games, _ => false, Array.Empty<string>()).Count == 0,
+        "the manifest change does not queue the game");
+}
+
+static void WorkshopChangeDoesNotQueueTheGame()
+{
+    var game = Fingerprint("Aloft", "27062980", "1", "1", 4);
+    var games = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase) { [AloftKey] = game };
+    var removed = Aloft(AloftWorkshop("100", "555", "100", extraItem: ""));
+    var seed = WorkshopQueue.Reconcile(new[] { Aloft(AloftWorkshop("100", "555", "100")) }, null, false, true, Array.Empty<string>(), _ => false);
+    var after = WorkshopQueue.Reconcile(new[] { removed }, seed.Baseline, true, true, Array.Empty<string>(), _ => false);
+    Check(after.Queue.Count == 0, "a removed item is not queued");
+    Check(after.Baseline[AloftKey].Items.ContainsKey("111") && !after.Baseline[AloftKey].Items.ContainsKey("222"),
+        "the removed item is dropped from the baseline");
+    Check(SteamUpdateQueue.DetectChanges(games, null, games, _ => false, Array.Empty<string>()).Count == 0,
+        "adding, changing or removing a workshop item does not queue the game");
+    Check(SteamUpdateQueue.ShouldQueue(4, knownSame: true, hasLastKnownBaseline: true, gameLogBuildMatches: false, excluded: false, alreadyPending: false) == false,
+        "an unchanged game stays unqueued");
+}
+
+static void WorkshopCompressionOffSkipsWalks()
+{
+    Check(!new AppSettings().CompressWorkshop, "the settings.json flag defaults to off");
+    var before = Aloft(AloftWorkshop("100", "555", "100"));
+    var seed = WorkshopQueue.Reconcile(new[] { before }, null, false, compressWorkshop: false, Array.Empty<string>(), _ => false);
+    var changed = Aloft(AloftWorkshop("400", "999", "400"));
+    var found = WorkshopQueue.Reconcile(new[] { changed }, seed.Baseline, true, compressWorkshop: false, Array.Empty<string>(), _ => false);
+    Check(seed.Queue.Count == 0 && found.Queue.Count == 0, "the flag off queues nothing, including a new manifest");
+    Check(WorkshopQueue.FoldersToWalk(false, AloftSteamApps, "1660080", new[] { "111", "222" }).Count == 0,
+        "the flag off yields no workshop folders to walk");
+    var on = WorkshopQueue.FoldersToWalk(true, AloftSteamApps, "1660080", new[] { "111" });
+    Check(on.Count == 1 && on[0].EndsWith(Path.Combine("1660080", "111")), "the flag on walks only the listed item");
+}
+
+static void WorkshopNeedsUpdateDefersTheItem()
+{
+    var settled = Aloft(AloftWorkshop("100", "555", "100"));
+    var seed = WorkshopQueue.Reconcile(new[] { settled }, null, false, true, Array.Empty<string>(), _ => false);
+    var busy = Aloft(AloftWorkshop("500", "888", "500", needsUpdate: "1"));
+    Check(busy.Busy && busy.Items["111"] == "888", "NeedsUpdate 1 is parsed, and the new manifest is visible");
+    var held = WorkshopQueue.Reconcile(new[] { busy }, seed.Baseline, true, true, Array.Empty<string>(), _ => false);
+    Check(held.Queue.Count == 0, "NeedsUpdate 1 defers the item");
+    Check(held.Baseline[AloftKey].Items["111"] == "555", "the deferred manifest is not written as settled");
+    var downloading = Aloft(AloftWorkshop("100", "555", "100"), downloads: true);
+    var temp = Aloft(AloftWorkshop("100", "888", "100"), temp: true);
+    Check(downloading.Busy && temp.Busy, "files in workshop\\downloads or workshop\\temp defer the app");
+    Check(WorkshopQueue.Reconcile(new[] { downloading }, seed.Baseline, true, true, Array.Empty<string>(), _ => false).Queue.Count == 0,
+        "a download folder with files queues nothing");
+    var clear = Aloft(AloftWorkshop("500", "888", "500"));
+    var ready = WorkshopQueue.Reconcile(new[] { clear }, seed.Baseline, true, true, Array.Empty<string>(), _ => false);
+    Check(ready.Queue.Count == 1 && ready.Queue[0].ItemId == "111" && ready.Queue[0].Manifest == "888",
+        "the item is queued once NeedsUpdate clears");
+}
+
+static void WorkshopUpgradeSeedQueuesNothing()
+{
+    var current = Aloft(AloftWorkshop("100", "555", "100"));
+    var seeded = WorkshopQueue.Reconcile(new[] { current }, baseline: null, hasBaseline: false, compressWorkshop: true, Array.Empty<string>(), _ => false);
+    Check(seeded.Seeded && seeded.Queue.Count == 0, "upgrade records the current manifests and queues nothing");
+    Check(seeded.Baseline[AloftKey].Items["111"] == "555" && seeded.Baseline[AloftKey].Items["222"] == "666",
+        "the seed is the manifest set");
+    var resave = Aloft(AloftWorkshop("999", "555", "999"));
+    var next = WorkshopQueue.Reconcile(new[] { resave }, seeded.Baseline, hasBaseline: true, compressWorkshop: false, Array.Empty<string>(), _ => false);
+    Check(!next.Seeded && next.Queue.Count == 0, "after the seed, a timestamp resave still queues nothing");
+    var state = new RunState();
+    Check(!state.HasWorkshopBaseline && state.PendingWorkshopKeys.Count == 0, "an older state.json has no workshop baseline and an empty item queue");
 }
 
 static (List<InstallLayout.Walk> Walks, (int Done, int Total, int Excluded) Counts) CountDiscovered(AcfInfo acf)

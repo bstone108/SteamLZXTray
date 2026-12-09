@@ -107,18 +107,17 @@ internal sealed partial class Engine
         string[] paths;
         lock (_debounce) { paths = _debounce.ToArray(); _debounce.Clear(); }
         bool queued = false;
+        bool workshop = false;
         lock (_scanLock)
         {
             foreach (var path in paths)
             {
-                string manifest = path;
-                if (InstallLayout.AppIdFromWorkshopFile(path) is string workshopApp)
+                if (InstallLayout.AppIdFromWorkshopFile(path) != null)
                 {
-                    string? workshopDir = Path.GetDirectoryName(path);
-                    string? steamApps = workshopDir == null ? null : Path.GetDirectoryName(workshopDir);
-                    if (steamApps == null) continue;
-                    manifest = Path.Combine(steamApps, "appmanifest_" + workshopApp + ".acf");
+                    workshop = true;
+                    continue;
                 }
+                string manifest = path;
                 var acf = AcfInfo.Read(manifest);
                 if (acf == null) continue;
                 string libPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(manifest)!, "..")).TrimEnd('\\');
@@ -129,15 +128,15 @@ internal sealed partial class Engine
                     queued = true;
                 }
             }
+            if (workshop && ReconcileWorkshop("Workshop file") > 0) queued = true;
         }
         if (queued) _wake.Set();
     }
 
-    /// <summary>Queues the game if it is ready to compress and the install changed. Does not write the cached ACF baseline.</summary>
+    /// <summary>Queues the game if it is ready to compress and the install changed. Does not write the cached ACF baseline. A workshop file is not a game change.</summary>
     private bool TryQueueWatcherHit(string key, AcfInfo acf)
     {
-        string workshop = InstallLayout.ReadWorkshopFingerprint(acf.ManifestPath, acf.AppId);
-        var now = SteamGameState.FromAcf(acf, workshop);
+        var now = SteamGameState.FromAcf(acf);
         var apps = LibraryDiscovery.AllApps(_libraries);
         string queueKey = apps.Count == 0 ? key : InstallLayout.CanonicalKey(apps, key);
         bool excluded = apps.Count == 0
@@ -154,8 +153,7 @@ internal sealed partial class Engine
                 seeded,
                 logMatches,
                 excluded,
-                _state.PendingTriggerKeys.Contains(queueKey, StringComparer.OrdinalIgnoreCase),
-                workshop);
+                _state.PendingTriggerKeys.Contains(queueKey, StringComparer.OrdinalIgnoreCase));
             if (!queue) return false;
             _state.PendingTriggerKeys.Add(queueKey);
             _state.Save();
@@ -170,7 +168,7 @@ internal sealed partial class Engine
     {
         var snapshot = new Dictionary<string, SteamGameState>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, acf) in LibraryDiscovery.ReadSupportedSteamAcfs(LibraryDiscovery.Discover(settings)))
-            snapshot[key] = SteamGameState.FromAcf(acf, InstallLayout.ReadWorkshopFingerprint(acf.ManifestPath, acf.AppId));
+            snapshot[key] = SteamGameState.FromAcf(acf);
         return snapshot;
     }
 
@@ -225,6 +223,7 @@ internal sealed partial class Engine
         {
             if (!Settings.WatchSteamUpdates)
             {
+                if (ReconcileWorkshop(reason) > 0) _wake.Set();
                 if (!quietIfUnchanged) Log.Write($"{reason} ACF scan skipped (Watch for Steam updates is off).");
                 return;
             }
@@ -260,6 +259,7 @@ internal sealed partial class Engine
                 int waiting = current.Count - recorded;
                 Log.Write($"{reason} ACF scan: recorded {recorded} game(s) as last known state (no prior baseline)."
                     + (waiting > 0 ? $" {waiting} game(s) have an update pending and were not recorded." : ""));
+                if (ReconcileWorkshop(reason) > 0) _wake.Set();
                 return;
             }
 
@@ -271,7 +271,71 @@ internal sealed partial class Engine
             }
             else if (!quietIfUnchanged)
                 Log.Write($"{reason} ACF scan: {current.Count} game(s) checked, none changed.");
+            if (ReconcileWorkshop(reason) > 0) _wake.Set();
         }
+    }
+
+    /// <summary>
+    /// Read every appworkshop file and either seed the manifest baseline (no queue) or queue items whose
+    /// manifest changed. Caller holds <c>_scanLock</c>. Returns how many items were queued.
+    /// </summary>
+    private int ReconcileWorkshop(string reason)
+    {
+        var apps = ReadWorkshopApps(Settings);
+        WorkshopQueue.Reconciliation result;
+        List<string> labels;
+        lock (_lock)
+        {
+            result = WorkshopQueue.Reconcile(
+                apps,
+                _state.HasWorkshopBaseline ? _state.WorkshopBaseline : null,
+                _state.HasWorkshopBaseline,
+                _settings.CompressWorkshop,
+                _state.PendingWorkshopKeys,
+                _settings.IsGameExcluded);
+            if (!result.Seeded && !result.Changed) return 0;
+            _state.WorkshopBaseline = result.Baseline;
+            if (result.Seeded) _state.HasWorkshopBaseline = true;
+            labels = new List<string>();
+            foreach (var change in result.Queue)
+            {
+                string key = WorkshopQueue.ItemKey(change.AppKey, change.ItemId);
+                if (!SteamUpdateQueue.LeaveQueued(_state.PendingWorkshopKeys, key)) continue;
+                labels.Add(change.ItemId);
+            }
+            _state.Save();
+        }
+        if (result.Seeded)
+            Log.Write($"{reason}: recorded workshop manifests ({result.Baseline.Count} app(s)); nothing queued.");
+        else if (labels.Count > 0)
+            Log.Write($"{reason}: {labels.Count} workshop item(s) queued (the game is not): {string.Join(", ", labels)}.");
+        return labels.Count;
+    }
+
+    private static List<WorkshopQueue.AppView> ReadWorkshopApps(AppSettings settings)
+    {
+        var list = new List<WorkshopQueue.AppView>();
+        foreach (var lib in LibraryDiscovery.Discover(settings))
+        {
+            if (lib.Kind != LibraryKind.Steam || !lib.Supported || !Directory.Exists(lib.SteamAppsDir)) continue;
+            string dir = Path.Combine(lib.SteamAppsDir, "workshop");
+            if (!Directory.Exists(dir)) continue;
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(dir, "appworkshop_*.acf"); }
+            catch { continue; }
+            foreach (var file in files)
+            {
+                string? appId = InstallLayout.AppIdFromWorkshopFile(file);
+                if (appId == null) continue;
+                string text;
+                try { text = File.ReadAllText(file); }
+                catch { continue; }
+                bool downloads = WorkshopQueue.FolderHoldsFiles(WorkshopQueue.DownloadFolder(lib.SteamAppsDir, appId));
+                bool temp = WorkshopQueue.FolderHoldsFiles(WorkshopQueue.TempFolder(lib.SteamAppsDir, appId));
+                list.Add(WorkshopQueue.Parse(LibraryDiscovery.SteamKey(lib.Path, appId), text, downloads, temp));
+            }
+        }
+        return list;
     }
 
     /// <summary>
