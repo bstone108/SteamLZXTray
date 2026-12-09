@@ -85,9 +85,10 @@ internal static class InstallLayout
                 if (directoryExists(w)) workshop = w;
             }
             if (install == null && workshop == null) continue;
+            // The game walk is the install folder only. Workshop items have their own queue and are not
+            // entered from here, so a workshop change cannot walk the game.
             var roots = new List<string>();
             if (install != null) roots.Add(install);
-            if (workshop != null) roots.Add(workshop);
             apps.Add(new AppInstall
             {
                 Acf = a,
@@ -230,47 +231,6 @@ internal static class InstallLayout
             if (!char.IsAsciiDigit(id[i])) return null;
         return id;
     }
-
-    public static string ReadWorkshopFingerprint(string? manifestPath, string appId)
-    {
-        if (string.IsNullOrEmpty(manifestPath) || string.IsNullOrEmpty(appId)) return "";
-        string? dir = Path.GetDirectoryName(manifestPath);
-        if (string.IsNullOrEmpty(dir)) return "";
-        try
-        {
-            string path = Path.Combine(dir, "workshop", "appworkshop_" + appId + ".acf");
-            if (!File.Exists(path)) return "";
-            return WorkshopFingerprint(File.ReadAllText(path));
-        }
-        catch { return ""; }
-    }
-
-    /// <summary>
-    /// Stable token for appworkshop_*.acf. <see cref="SteamGameState.WorkshopBusy"/> while Steam is still downloading it.
-    /// Empty when there is no workshop manifest. Does not read the content files.
-    /// </summary>
-    public static string WorkshopFingerprint(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return "";
-        VdfNode root;
-        try { root = VdfNode.Parse(text); }
-        catch { return ""; }
-        var app = root.Node("AppWorkshop") ?? root;
-        if (NeedsWork(app.Str("NeedsUpdate")) || NeedsWork(app.Str("NeedsDownload")))
-            return SteamGameState.WorkshopBusy;
-        var sb = new System.Text.StringBuilder();
-        sb.Append(app.Str("TimeLastUpdated") ?? "0").Append('|').Append(app.Str("SizeOnDisk") ?? "0");
-        var items = app.Node("WorkshopItemsInstalled");
-        if (items != null)
-        {
-            foreach (var kv in items.Ordered.OrderBy(k => k.Key, StringComparer.Ordinal))
-                sb.Append('|').Append(kv.Key).Append(':').Append(kv.Value.Str("size") ?? "").Append(':').Append(kv.Value.Str("timeupdated") ?? "");
-        }
-        return sb.ToString();
-    }
-
-    private static bool NeedsWork(string? value) =>
-        !string.IsNullOrEmpty(value) && value != "0";
 
     private static long AppNum(string? appId) => long.TryParse(appId, out var n) ? n : long.MaxValue;
 

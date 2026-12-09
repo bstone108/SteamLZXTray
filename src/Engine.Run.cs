@@ -175,6 +175,7 @@ internal sealed partial class Engine
                             StartRun(RunKind.Scheduled, null);
                         else if (hold.Count > 0)
                         {
+                            if (WalkReadyWorkshop()) continue;
                             if (!_loggedSteamHold)
                             {
                                 Log.Write($"Queued Steam update still in progress ({hold.Count} game(s)); waiting for the manifest to settle.");
@@ -189,7 +190,7 @@ internal sealed partial class Engine
                 }
 
                 if (_state.ActiveRun != RunKind.None) ExecuteRun();
-                else
+                else if (!WalkReadyWorkshop())
                 {
                     SetPhase(Phase.Idle, "");
                     _wake.WaitOne(TimeSpan.FromSeconds(30));
@@ -525,14 +526,6 @@ internal sealed partial class Engine
                 {
                     if (!SteamGameState.IsFullyInstalled(pair.App)) continue;
                     if (!_gameLog.Steam.TryGetValue(pair.Key, out var e) || e.BuildId != pair.App.BuildId) return false;
-                    string fp = InstallLayout.ReadWorkshopFingerprint(pair.App.ManifestPath, pair.App.AppId);
-                    if (SteamGameState.IsWorkshopBusy(fp)) continue; // install is done; the watcher queues when the download finishes
-                    if (!_state.HasLastKnownSteamState || !_state.LastKnownSteamState.TryGetValue(pair.Key, out var known))
-                    {
-                        if (fp.Length > 0) return false;
-                        continue;
-                    }
-                    if ((known.Workshop ?? "") != fp) return false;
                 }
             }
             return true;
@@ -580,6 +573,117 @@ internal sealed partial class Engine
         return true;
     }
 
+    /// <summary>
+    /// Walk queued workshop items, each at steamapps\workshop\content\appid\itemid. Returns true when one finished.
+    /// The game is not walked. A busy item stays queued. The flag off walks nothing.
+    /// </summary>
+    private bool WalkReadyWorkshop()
+    {
+        if (!Settings.CompressWorkshop) return false;
+        List<string> keys;
+        lock (_lock) keys = _state.PendingWorkshopKeys.ToList();
+        if (keys.Count == 0) return false;
+        bool walked = false;
+        var libs = LibraryDiscovery.Discover(Settings);
+        foreach (var key in keys)
+        {
+            if (ShouldAbort || !Settings.CompressWorkshop) return walked;
+            if (!WorkshopQueue.TrySplitItemKey(key, out var appKey, out var itemId))
+            {
+                DropWorkshopKey(key);
+                continue;
+            }
+            bool excluded;
+            lock (_lock) excluded = _settings.IsGameExcluded(appKey);
+            if (excluded)
+            {
+                DropWorkshopKey(key);
+                continue;
+            }
+            string? libPath = AppSettings.SteamKeyLibraryPath(appKey);
+            int bar = appKey.LastIndexOf('|');
+            string appId = bar >= 0 ? appKey[(bar + 1)..] : "";
+            var lib = libs.FirstOrDefault(l => l.Kind == LibraryKind.Steam && libPath != null && l.Path.Equals(libPath, StringComparison.OrdinalIgnoreCase));
+            if (lib == null || !Directory.Exists(lib.SteamAppsDir)) continue;
+            string acfPath = Path.Combine(lib.SteamAppsDir, "workshop", "appworkshop_" + appId + ".acf");
+            string text;
+            try { text = File.Exists(acfPath) ? File.ReadAllText(acfPath) : ""; }
+            catch { continue; }
+            bool downloads = WorkshopQueue.FolderHoldsFiles(WorkshopQueue.DownloadFolder(lib.SteamAppsDir, appId));
+            bool temp = WorkshopQueue.FolderHoldsFiles(WorkshopQueue.TempFolder(lib.SteamAppsDir, appId));
+            var view = WorkshopQueue.Parse(appKey, text, downloads, temp);
+            if (view.Busy) continue;
+            if (!view.Items.TryGetValue(itemId, out var manifest))
+            {
+                DropWorkshopItem(appKey, itemId, key);
+                continue;
+            }
+            lock (_lock)
+            {
+                if (_state.WorkshopBaseline.TryGetValue(appKey, out var set)
+                    && set.Items != null
+                    && set.Items.TryGetValue(itemId, out var have)
+                    && have == manifest)
+                {
+                    _state.PendingWorkshopKeys.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+                    _state.Save();
+                    continue;
+                }
+            }
+            string folder = WorkshopQueue.ItemFolder(lib.SteamAppsDir, appId, itemId);
+            if (!Directory.Exists(folder)) continue;
+            var unit = new WorkUnit
+            {
+                Key = key,
+                DisplayName = $"Workshop {appId}/{itemId}",
+                Root = folder,
+                Roots = new List<string> { folder },
+                Library = lib,
+            };
+            SetPhase(Phase.Working, "");
+            lock (_lock)
+            {
+                _curLib = lib.Path;
+                _curGame = unit.DisplayName;
+                _curFile = "";
+                _curVolume = lib.VolumeRoot;
+            }
+            Log.Write($"Walking workshop item {itemId} for app {appId} ({folder}).");
+            var result = WalkUnit(unit, null);
+            if (result != UnitResult.Completed) return walked;
+            lock (_lock)
+            {
+                WorkshopQueue.RememberItem(_state.WorkshopBaseline, appKey, itemId, manifest);
+                _state.HasWorkshopBaseline = true;
+                _state.PendingWorkshopKeys.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+                _state.Save();
+                _curGame = _curFile = "";
+            }
+            walked = true;
+        }
+        return walked;
+    }
+
+    private void DropWorkshopKey(string key)
+    {
+        lock (_lock)
+        {
+            if (_state.PendingWorkshopKeys.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase)) > 0)
+                _state.Save();
+        }
+    }
+
+    private void DropWorkshopItem(string appKey, string itemId, string key)
+    {
+        lock (_lock)
+        {
+            if (_state.WorkshopBaseline.TryGetValue(appKey, out var set) && set.Items != null)
+                set.Items.Remove(itemId);
+            _state.PendingWorkshopKeys.RemoveAll(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+            _state.Save();
+        }
+    }
+
     /// <summary>Re-read each app manifest. A pending update is not walked; the key stays queued for when Steam finishes.</summary>
     private bool DeferIfUpdatePending(WorkUnit u)
     {
@@ -608,7 +712,7 @@ internal sealed partial class Engine
     {
         if (u.Apps.Count > 0)
         {
-            var ready = new List<(AcfInfo Now, string Key, string Fingerprint)>();
+            var ready = new List<(AcfInfo Now, string Key)>();
             var requeue = new List<string>();
             foreach (var pair in AppPairs(u))
             {
@@ -620,21 +724,18 @@ internal sealed partial class Engine
                     Log.Write($"{pair.App.Name}: manifest changed during walk; not marking complete.");
                     continue;
                 }
-                string fp = InstallLayout.ReadWorkshopFingerprint(now.ManifestPath, now.AppId);
-                if (SteamGameState.IsWorkshopBusy(fp))
-                    Log.Write($"{pair.App.Name}: workshop still downloading; the install is marked done and the workshop is queued when Steam finishes.");
-                ready.Add((now, pair.Key, fp));
+                ready.Add((now, pair.Key));
             }
             lock (_lock)
             {
                 foreach (var key in requeue)
                     SteamUpdateQueue.LeaveQueued(_state.PendingTriggerKeys, key);
                 bool was = IsCompletedForDisplay(u);
-                foreach (var (now, key, fp) in ready)
+                foreach (var (now, key) in ready)
                 {
                     string name = string.IsNullOrEmpty(now.Name) ? now.InstallDir : now.Name;
                     _gameLog.Steam[key] = new GameLogEntry { Name = name, BuildId = now.BuildId, Library = u.Library.Path, CompletedUtc = DateTime.UtcNow };
-                    RecordProcessedSteamState(key, SteamGameState.FromAcf(now, fp));
+                    RecordProcessedSteamState(key, SteamGameState.FromAcf(now));
                 }
                 if (ready.Count > 0) _gameLog.Save();
                 if (requeue.Count > 0) _state.Save();

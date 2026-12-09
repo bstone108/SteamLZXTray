@@ -19,19 +19,9 @@ internal sealed partial class Engine
     private static List<string> UnitRoots(WorkUnit u) =>
         u.Roots.Count > 0 ? u.Roots : new List<string> { u.Root };
 
-    /// <summary>Workshop content Steam is still writing. The install folder is not skipped.</summary>
-    private static bool WorkshopRootBusy(WorkUnit u, string root)
-    {
-        if (u.Library == null || !u.WorkshopRoots.Any(r => r.Equals(root, StringComparison.OrdinalIgnoreCase))) return false;
-        foreach (var app in u.Apps)
-        {
-            if (!InstallLayout.WorkshopContent(u.Library.SteamAppsDir, app.AppId).Equals(root, StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (SteamGameState.IsWorkshopBusy(InstallLayout.ReadWorkshopFingerprint(app.ManifestPath, app.AppId)))
-                return true;
-        }
-        return false;
-    }
+    /// <summary>The whole workshop content folder is never part of a game walk. Changed items are walked on their own.</summary>
+    private static bool WorkshopRootBusy(WorkUnit u, string root) =>
+        u.WorkshopRoots.Any(r => r.Equals(root, StringComparison.OrdinalIgnoreCase));
 
     private int _walkRootIndex;
 
@@ -59,7 +49,7 @@ internal sealed partial class Engine
         {
             if (WorkshopRootBusy(u, roots[i]))
             {
-                Log.Write($"{u.DisplayName}: workshop still downloading, left for when Steam finishes ({roots[i]}).");
+                Log.Write($"{u.DisplayName}: workshop content is not part of the game walk ({roots[i]}).");
                 continue;
             }
             _walkRootIndex = i;

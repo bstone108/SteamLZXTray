@@ -454,6 +454,7 @@ internal sealed partial class MainForm : Form
             ExcludedDrives = ParseDrives(_txtExcluded.Text),
             CustomFolders = _lstCustom.Items.Cast<string>().ToList(),
             ExcludedGames = _engine.Settings.ExcludedGames.ToList(),
+            CompressWorkshop = _engine.Settings.CompressWorkshop,
         };
         try { _engine.ApplySettings(s); }
         catch (Exception ex) { MessageBox.Show(this, "Could not save settings: " + ex.Message, Text); }
